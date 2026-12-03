@@ -1,0 +1,10 @@
+cat << 'EOF' > .dockerignore
+node_modules
+.next
+.git
+.gitignore
+.env*
+README.md
+Dockerfile
+.dockerignore
+EOF
