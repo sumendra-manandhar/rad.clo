@@ -5,6 +5,7 @@ const nextConfig: NextConfig = {
   // the 3D canvas's WebGL context ~0.5s after load (the shirt vanishes).
   // Production is unaffected either way.
   reactStrictMode: false,
+  output: "standalone",
 };
 
 export default nextConfig;
