@@ -702,8 +702,17 @@ function ViewFocus({ view, nonce }) {
   return null;
 }
 
-// Preload so there's no flicker
-useGLTF.preload("/tshirt.glb");
+// Preload so there's no flicker: the tee (the default) right away, then the
+// other garments in the background once the browser is idle, so switching
+// garment in the studio doesn't wait on a download. useGLTF shares the cache,
+// so a model the page asks for first is never fetched twice.
+useGLTF.preload(MODELS.tee.url);
+if (typeof window !== "undefined") {
+  const idle = window.requestIdleCallback ?? ((cb) => setTimeout(cb, 1500));
+  idle(() => {
+    for (const m of Object.values(MODELS)) if (m.url !== MODELS.tee.url) useGLTF.preload(m.url);
+  }, { timeout: 4000 });
+}
 
 // ── Loading placeholder ───────────────────────────────────────────────────────
 function Loader() {

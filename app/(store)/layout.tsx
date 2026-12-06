@@ -3,6 +3,7 @@ import Footer from "@/components/Footer";
 import { CartProvider } from "@/lib/cart-context";
 import ChatButtons from "@/components/ChatButtons";
 import MobileTabBar from "@/components/MobileTabBar";
+import ModelPrefetch from "@/components/ModelPrefetch";
 
 export default function StoreLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -14,6 +15,7 @@ export default function StoreLayout({ children }: { children: React.ReactNode })
         <Footer />
         <ChatButtons />
         <MobileTabBar />
+        <ModelPrefetch />
       </div>
     </CartProvider>
   );
