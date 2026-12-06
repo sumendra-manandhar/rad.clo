@@ -419,6 +419,44 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
     return { scale: s, center: c, chestY };
   }, [cloned, cfg]);
 
+  // Front-to-back extent of the fabric in 1-inch cells across the garment
+  // (root space, x/y), built once per model from its vertices. Front and back
+  // prints use it to fit their projection to the fabric's curve: far cheaper
+  // than raycasting the (up to ~400k triangle) model while a design is dragged.
+  const surface = useMemo(() => {
+    if (rootBox.isEmpty()) return null;
+    const top = cfg.shoulderY ?? rootBox.max.y;
+    const cell = (top - rootBox.min.y) / cfg.lengthIn;
+    const cols = Math.ceil((rootBox.max.x - rootBox.min.x) / cell) + 1;
+    const rows = Math.ceil((rootBox.max.y - rootBox.min.y) / cell) + 1;
+    const minZ = new Float32Array(cols * rows).fill(Infinity);
+    const maxZ = new Float32Array(cols * rows).fill(-Infinity);
+    const v = new THREE.Vector3();
+    for (const { mesh, fromRoot } of panels) {
+      const toRoot = fromRoot.clone().invert();
+      const pos = mesh.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(toRoot);
+        const c = Math.floor((v.x - rootBox.min.x) / cell);
+        const r = Math.floor((v.y - rootBox.min.y) / cell);
+        if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+        const k = r * cols + c;
+        if (v.z < minZ[k]) minZ[k] = v.z;
+        if (v.z > maxZ[k]) maxZ[k] = v.z;
+      }
+    }
+    // Fabric facing `side` (+1 front, -1 back) at root (x, y), and the
+    // opposite panel's fabric there (depths along that side's outward normal)
+    return (x, y, side) => {
+      const c = Math.floor((x - rootBox.min.x) / cell);
+      const r = Math.floor((y - rootBox.min.y) / cell);
+      if (c < 0 || r < 0 || c >= cols || r >= rows) return null;
+      const k = r * cols + c;
+      if (minZ[k] === Infinity) return null;
+      return side > 0 ? { near: maxZ[k], far: minZ[k] } : { near: -minZ[k], far: -maxZ[k] };
+    };
+  }, [panels, rootBox, cfg]);
+
   // Resolve each print (area in inches from lib/print-locations + the
   // customer's placement inside it) to a point on the fabric, then into
   // every overlapping panel's local space.
@@ -469,18 +507,65 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
           : aim.clone().addScaledVector(normal, (sleeve ? size.x : size.z) / 2);
 
         const width = pl.w * loc.inches.w * inch;
+        const aspect = crop ? loc.inches.w / loc.inches.h : print.aspect || 0.5;
         // Shallow projection: deep enough to wrap the curve of the fabric,
         // too shallow to reach the opposite side of the shirt.
-        const depth = sleeve ? size.x * 0.12 : size.z * cfg.depth;
+        let depth = sleeve ? size.x * 0.12 : size.z * cfg.depth;
+        let centre = point;
+
+        // Front/back prints: the chest curves back towards the collar and
+        // sides, so a fixed depth can leave the top corners of a big print
+        // behind the projection and cut them off. Sample the fabric across
+        // the artwork and stretch the projection to cover all of it, while
+        // stopping short of the opposite panel.
+        if (!sleeve && hit && surface) {
+          const atPoint = point.dot(normal);
+          const side = normal.z > 0 ? 1 : -1;
+          const h = width / aspect;
+          const cos = Math.cos(pl.rotation || 0);
+          const sin = Math.sin(pl.rotation || 0);
+          const pad = size.z * 0.04;
+          let near = atPoint + depth / 2;
+          let back = atPoint - depth / 2;
+          let fabricMin = Infinity;
+          let behind = -Infinity; // nearest fabric of the opposite panel
+          const N = 8;
+          for (let i = 0; i <= N; i++) {
+            for (let k = 0; k <= N; k++) {
+              const u = (i / N - 0.5) * width;
+              const v = (k / N - 0.5) * h;
+              // Clockwise rotation as seen from this side
+              const sx = u * cos + v * sin;
+              const sy = -u * sin + v * cos;
+              const at = surface(point.x + right.x * sx, point.y + sy, side);
+              if (!at) continue;
+              fabricMin = Math.min(fabricMin, at.near);
+              near = Math.max(near, at.near + pad);
+              if (at.far < at.near - pad) behind = Math.max(behind, at.far);
+            }
+          }
+          if (fabricMin < Infinity) {
+            back = Math.min(back, fabricMin - pad);
+            // Grow by at most 30% of the usual depth each way, so things
+            // standing off the fabric (drawstrings, a pocket's edge) can't
+            // stretch the projection across the garment
+            const grow = depth * 0.3;
+            near = Math.min(near, atPoint + depth / 2 + grow);
+            back = Math.max(back, atPoint - depth / 2 - grow);
+            // Keep clear of the opposite panel so the print doesn't show through
+            if (behind > -Infinity) back = Math.max(back, Math.min(behind + pad, fabricMin - pad / 2));
+            depth = near - back;
+            centre = point.clone().addScaledVector(normal, (near + back) / 2 - atPoint);
+          }
+        }
 
         // Bounds of the projection: the rotated artwork across the fabric
         // (tall artwork assumed when its shape isn't known), `depth` through it.
-        const aspect = crop ? loc.inches.w / loc.inches.h : print.aspect || 0.5;
         const reach = Math.hypot(width, width / aspect);
         const extent = new THREE.Vector3(reach, reach, reach);
         if (normal.x) extent.x = depth;
         else extent.z = depth;
-        const decalBox = new THREE.Box3().setFromCenterAndSize(point, extent);
+        const decalBox = new THREE.Box3().setFromCenterAndSize(centre, extent);
 
         const panelPlacements = panels
           .filter((p) => p.box.intersectsBox(decalBox))
@@ -499,7 +584,7 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
             fromRoot.decompose(new THREE.Vector3(), new THREE.Quaternion(), s);
             return {
               mesh,
-              position: point.clone().applyMatrix4(fromRoot).toArray(),
+              position: centre.clone().applyMatrix4(fromRoot).toArray(),
               rotation: [e.x, e.y, e.z],
               unit: s.x,
             };
@@ -515,7 +600,7 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
         };
       })
       .filter(Boolean);
-  }, [prints, panels, rootBox, cloned, cfg]);
+  }, [prints, panels, rootBox, cloned, cfg, surface]);
 
   // Ready once the shirt and every print's artwork are loaded.
   const allLoaded = placements.every((p) => loadedSrcs.has(p.src));
