@@ -3,7 +3,7 @@
 
 export const CONTACT = {
   /** WhatsApp / Viber number in international format, e.g. "+9779812345678" */
-  phone: "",
+  phone: "+9779705331064",
   /** Facebook page username for Messenger, e.g. "radclo.np" (from facebook.com/radclo.np) */
   facebookPage: "",
   email: "hello@radclo.com",
