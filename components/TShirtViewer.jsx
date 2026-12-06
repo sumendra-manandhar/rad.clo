@@ -76,7 +76,7 @@ function knockOutBackground(img) {
 // Loads a texture manually (instead of drei's Suspense-coupled useTexture)
 // so a failed load is logged clearly instead of the design just silently
 // never appearing. Returns null until the texture is ready.
-function useDecalTexture(src) {
+function useDecalTexture(src, knockout = true) {
   const [texture, setTexture] = useState(null);
 
   useEffect(() => {
@@ -93,7 +93,7 @@ function useDecalTexture(src) {
       if (cancelled) return;
       let source = img;
       try {
-        source = knockOutBackground(img);
+        if (knockout) source = knockOutBackground(img);
       } catch (err) {
         // Cross-origin image without CORS headers: use it as-is.
         console.warn("[TShirtViewer] couldn't process design background:", err);
@@ -109,7 +109,7 @@ function useDecalTexture(src) {
     return () => {
       cancelled = true;
     };
-  }, [src]);
+  }, [src, knockout]);
 
   return texture;
 }
@@ -148,8 +148,8 @@ function useCroppedTexture(texture, crop) {
 // panels are stored Z-up and stood upright by a -90° parent rotation, so a
 // decal attached anywhere else misses that rotation and lies flat under the
 // shirt.
-function PrintDecal({ id, src, placement, crop, hidden = false, onLoaded, onSelect, order = 0 }) {
-  const loaded = useDecalTexture(src);
+function PrintDecal({ id, src, knockout = true, placement, crop, hidden = false, onLoaded, onSelect, order = 0 }) {
+  const loaded = useDecalTexture(src, knockout);
   // Runs after the decals below have been built onto the fabric
   useEffect(() => {
     if (loaded) onLoaded(src, id);
@@ -594,6 +594,7 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
           key: print.id ?? print.location,
           id: print.id,
           src: print.src,
+          knockout: print.knockout !== false,
           hidden: !!print.hidden,
           crop,
           placement: { width, depth, panels: panelPlacements },
@@ -621,6 +622,7 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
           key={`${p.key}:${p.src.slice(-40)}`}
           id={p.id}
           src={p.src}
+          knockout={p.knockout}
           hidden={p.hidden}
           placement={p.placement}
           crop={p.crop}

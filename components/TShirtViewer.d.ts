@@ -15,6 +15,12 @@ export type ViewerPrint = {
   hidden?: boolean;
   /** Artwork width ÷ height; when given, a design scaled past its area is cropped to it */
   aspect?: number;
+  /**
+   * Hide a white background on artwork with no transparency (default true).
+   * Pass false when the image is exactly what prints (customer uploads,
+   * already edited), so the preview never hides something the print has.
+   */
+  knockout?: boolean;
 };
 
 export type TShirtViewerProps = {

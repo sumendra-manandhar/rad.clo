@@ -1,8 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useSearchParams } from "next/navigation";
 import dynamic from "next/dynamic";
+import ArtworkEditor from "@/components/ArtworkEditor";
+import type { ArtEdit } from "@/lib/artwork-edit";
 import {
   ArrowLeft,
   Images,
@@ -37,6 +40,7 @@ import {
   Download,
   Maximize2,
   Minimize2,
+  Crop,
 } from "lucide-react";
 import type { Category, Design, PrintPlacement, PrintSpec } from "@/lib/types";
 import {
@@ -102,7 +106,8 @@ type Tab = "store" | "upload" | "text";
 
 type Art =
   | { type: "gallery"; designId: string }
-  | { type: "upload"; src: string; name: string }
+  /** src = the edited PNG that prints; original + edit let the customer re-edit it */
+  | { type: "upload"; src: string; name: string; original?: string; edit?: ArtEdit }
   | { type: "text"; src: string; text: string; style: TextStyle; rendered: string };
 
 /** A design on the garment: artwork, the print area it's in and its box on the position guide. */
@@ -407,6 +412,8 @@ export default function CustomizeStudio({
   const [storeCat, setStoreCat] = useState(initialDesign?.category ?? "all");
   const [storeQuery, setStoreQuery] = useState("");
   const [uploadError, setUploadError] = useState("");
+  /** Crop / background editor: a new upload, or an existing upload layer being re-edited */
+  const [artEditor, setArtEditor] = useState<{ src: string; name: string; layerId?: string; initial?: ArtEdit } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [status, setStatus] = useState<"idle" | "adding" | "added" | "error">("idle");
@@ -450,7 +457,15 @@ export default function CustomizeStudio({
   const viewerPrints = useMemo(
     () =>
       throttled
-        .map((p) => ({ id: p.layer.id, location: p.loc.id, src: srcOf(p.layer), placement: p.placement, aspect: p.layer.aspect }))
+        .map((p) => ({
+          id: p.layer.id,
+          location: p.loc.id,
+          src: srcOf(p.layer),
+          placement: p.placement,
+          aspect: p.layer.aspect,
+          // Uploads print exactly as edited, so the preview mustn't hide their background
+          knockout: p.layer.type !== "upload",
+        }))
         .filter((p) => p.src && shapeKnown),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [throttled, shapeKnown]
@@ -620,8 +635,9 @@ export default function CustomizeStudio({
     setUploadError("");
     if (file.size > 15 * 1024 * 1024) return setUploadError("Please choose an image under 15 MB.");
     try {
-      const { src, aspect } = await fileToPng(file);
-      addLayer({ type: "upload", src, name: file.name }, aspect);
+      const { src } = await fileToPng(file);
+      // Crop and remove the background before it goes on the shirt
+      setArtEditor({ src, name: file.name });
     } catch (e) {
       setUploadError((e as Error).message);
     }
@@ -703,7 +719,10 @@ export default function CustomizeStudio({
     const t = setTimeout(() => {
       try {
         if (!layers.length) return localStorage.removeItem(DRAFT_KEY);
-        const slim = layers.map((l) => (l.type === "text" ? { ...l, src: "" } : l));
+        // Text is re-rendered on restore; an upload keeps only its edited image
+        const slim = layers.map((l) =>
+          l.type === "text" ? { ...l, src: "" } : l.type === "upload" ? { ...l, original: undefined, edit: undefined } : l
+        );
         localStorage.setItem(DRAFT_KEY, JSON.stringify({ garment, color, size, qty, layers: slim } satisfies Draft));
       } catch {
         // storage full (big uploads) or blocked — the draft is a convenience
@@ -790,6 +809,28 @@ export default function CustomizeStudio({
     Math.abs(fixed.placement.y - fixedSpot.placement.y) < 1e-6 &&
     Math.abs(fixed.placement.w - fixedSpot.placement.w) < 1e-6 &&
     fixed.placement.rotation === 0;
+
+  const artEditorEl =
+    artEditor &&
+    createPortal(
+      <ArtworkEditor
+        key={`${artEditor.layerId ?? "new"}:${artEditor.src.length}`}
+        src={artEditor.src}
+        name={artEditor.name}
+        initial={artEditor.initial}
+        shirtColor={color}
+        onCancel={() => setArtEditor(null)}
+        onApply={({ src, aspect, edit }) => {
+          const { layerId, src: original, name } = artEditor;
+          if (layerId) updateLayer(layerId, { src, aspect, original, edit } as Partial<Layer>);
+          else addLayer({ type: "upload", src, name, original, edit }, aspect);
+          setArtEditor(null);
+          // Show its size controls and the Artwork button for further edits
+          setPanel("designs");
+        }}
+      />,
+      document.body
+    );
 
   const addButton = (
     <button
@@ -1179,6 +1220,7 @@ export default function CustomizeStudio({
 
   return (
     <div className="fixed inset-0 z-45 bg-[#141414] text-paper flex flex-col">
+      {artEditorEl}
       {/* Top bar */}
       <header className="shrink-0 flex items-center justify-between gap-3 px-4 sm:px-6 h-16 border-b border-white/10">
         <button
@@ -1396,6 +1438,7 @@ export default function CustomizeStudio({
                       }}
                     />
                     {uploadError && <p className="text-xs text-red-600 mt-2">{uploadError}</p>}
+                    <p className="text-[11px] text-muted mt-2">After uploading you can crop it and remove the background.</p>
                   </div>
                 )}
 
@@ -1492,6 +1535,11 @@ export default function CustomizeStudio({
                       onForward={() => reorderLayer(sel.id, 1)}
                       onBack={() => reorderLayer(sel.id, -1)}
                       onDuplicate={() => duplicateLayer(sel)}
+                      onEditArt={
+                        sel.type === "upload"
+                          ? () => setArtEditor({ src: sel.original ?? sel.src, name: sel.name, layerId: sel.id, initial: sel.original ? sel.edit : undefined })
+                          : undefined
+                      }
                       onRemove={() => removeLayer(sel.id)}
                     />
                             </div>
@@ -1634,6 +1682,7 @@ function SelectedDesign({
   onForward,
   onBack,
   onDuplicate,
+  onEditArt,
   onRemove,
 }: {
   /** Shown inside its list card: no own header or frame */
@@ -1655,6 +1704,8 @@ function SelectedDesign({
   onForward: () => void;
   onBack: () => void;
   onDuplicate: () => void;
+  /** Uploads: reopen the crop / background editor */
+  onEditArt?: () => void;
   onRemove: () => void;
 }) {
   const b = layer.box;
@@ -1687,6 +1738,7 @@ function SelectedDesign({
     ["Forward", ArrowUpToLine, onForward, false, !canForward],
     ["Back", ArrowDownToLine, onBack, false, !canBack],
     ["Copy", Copy, onDuplicate, false, false],
+    ...(onEditArt ? ([["Artwork", Crop, onEditArt, false, false]] as const) : []),
     ...(embedded ? [] : ([["Delete", Trash2, onRemove, true, false]] as const)),
   ] as const;
 
@@ -1708,7 +1760,7 @@ function SelectedDesign({
           </div>
         </div>
       )}
-      <div className={`grid gap-1.5 ${actions.length === 5 ? "grid-cols-5" : "grid-cols-4"}`}>
+      <div className={`grid gap-1.5 ${actions.length === 6 ? "grid-cols-3" : actions.length === 5 ? "grid-cols-5" : "grid-cols-4"}`}>
         {actions.map(([label, Icon, run, danger, disabled]) => (
           <button
             key={label}
