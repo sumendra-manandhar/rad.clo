@@ -2,12 +2,14 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Minus, Plus, Trash2, CheckCircle2, Loader2, Copy, Check, Package, LogOut } from "lucide-react";
+import { Minus, Plus, Trash2, CheckCircle2, Loader2, Copy, Check, Package, LogOut, Box } from "lucide-react";
 import GoogleButton from "@/components/GoogleButton";
 import { authEnabled } from "@/lib/supabase/config";
 import { useCart } from "@/lib/cart-context";
 import { FREE_SHIPPING_FROM, formatPrice, shippingFor } from "@/lib/garments";
 import { CartThumb, PrintList, itemSummary } from "@/components/CartDrawer";
+import CartItemPreview from "@/components/CartItemPreview";
+import type { CartItem } from "@/lib/types";
 
 export default function CartPage() {
   const { items, removeItem, updateQty, totalPrice, clearCart } = useCart();
@@ -19,6 +21,8 @@ export default function CartPage() {
   const [account, setAccount] = useState<{ name: string; email: string; avatarUrl?: string } | null>(null);
   const [checking, setChecking] = useState(authEnabled);
   const [copied, setCopied] = useState(false);
+  /** Cart item open in the 3D preview */
+  const [preview, setPreview] = useState<CartItem | null>(null);
 
   useEffect(() => {
     if (!authEnabled) return;
@@ -135,11 +139,25 @@ export default function CartPage() {
           <ul className="divide-y divide-line border-y border-line">
             {items.map((item) => (
               <li key={item.id} className="flex gap-4 py-6">
-                <CartThumb item={item} className="w-24 h-24" />
+                <button
+                  onClick={() => setPreview(item)}
+                  aria-label={`View ${item.garmentLabel} in 3D`}
+                  className="shrink-0 rounded-xl transition-transform hover:scale-[1.03] focus-visible:outline-2 focus-visible:outline-ink"
+                >
+                  <CartThumb item={item} className="w-24 h-24" />
+                </button>
                 <div className="flex-1 min-w-0">
-                  <p className="font-semibold">{item.garmentLabel}</p>
+                  <button onClick={() => setPreview(item)} className="font-semibold text-left hover:underline">
+                    {item.garmentLabel}
+                  </button>
                   <p className="text-sm text-muted mt-1">{itemSummary(item)}</p>
                   <PrintList item={item} className="mt-1.5" />
+                  <button
+                    onClick={() => setPreview(item)}
+                    className="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold border-b border-ink pb-0.5 hover:text-flame hover:border-flame"
+                  >
+                    <Box className="w-3.5 h-3.5" /> View in 3D · Edit
+                  </button>
                   <div className="flex items-center justify-between mt-3">
                     <div className="flex items-center border border-line rounded-full">
                       <button onClick={() => updateQty(item.id, item.qty - 1)} className="p-2" aria-label="Decrease">
@@ -247,6 +265,7 @@ export default function CartPage() {
           )}
         </div>
       )}
+      {preview && <CartItemPreview item={preview} onClose={() => setPreview(null)} />}
     </div>
   );
 }

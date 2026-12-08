@@ -51,8 +51,8 @@ export default function MobileTabBar() {
           <Link href="/" className={tab(pathname === "/")}>
             <Home className="w-5.5 h-5.5" strokeWidth={pathname === "/" ? 2.5 : 2} /> Home
           </Link>
-          <Link href="/shop" className={tab(pathname.startsWith("/shop"))}>
-            <LayoutGrid className="w-5.5 h-5.5" strokeWidth={pathname.startsWith("/shop") ? 2.5 : 2} /> Shop
+          <Link href="/shop" className={tab((pathname.startsWith("/shop") || pathname.startsWith("/design/")))}>
+            <LayoutGrid className="w-5.5 h-5.5" strokeWidth={(pathname.startsWith("/shop") || pathname.startsWith("/design/")) ? 2.5 : 2} /> Shop
           </Link>
           <Link href="/customize" className="flex flex-col items-center gap-0.5 pb-1.5 text-[10px] font-semibold text-ink active:scale-90 transition">
             <span className="-mt-6 w-14 h-14 rounded-full bg-lime ring-4 ring-paper shadow-lg flex items-center justify-center">

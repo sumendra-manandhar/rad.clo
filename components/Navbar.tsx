@@ -35,7 +35,9 @@ export default function Navbar() {
 
           <nav className="hidden md:flex items-center gap-1">
             {LINKS.map((l) => {
-              const active = !l.href.includes("#") && (pathname || "").startsWith(l.href);
+              // Design product pages belong to the shop
+              const path = (pathname || "").startsWith("/design/") ? "/shop" : pathname || "";
+              const active = !l.href.includes("#") && path.startsWith(l.href);
               return (
                 <Link
                   key={l.href}

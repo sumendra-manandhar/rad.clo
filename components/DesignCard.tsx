@@ -14,7 +14,7 @@ export default function DesignCard({
   fromPrice: number;
 }) {
   return (
-    <Link href={`/customize?design=${design.slug}`} className="group block">
+    <Link href={`/design/${design.slug}`} className="group block">
       <div className="relative aspect-square rounded-2xl bg-white border border-line overflow-hidden">
         {/* eslint-disable-next-line @next/next/no-img-element -- admin-uploaded images of unknown size/host */}
         <img

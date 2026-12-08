@@ -171,7 +171,7 @@ export default function HeroPlayground({ designs, pricing }: { designs: Design[]
   const price = base + (src ? pricing.location[spot.location] : 0) + (mode === "design" ? design?.price ?? 0 : 0);
   const studioHref =
     mode === "design" && design
-      ? `/customize?design=${design.slug}&garment=${heroGarment.slug}&color=${encodeURIComponent(color)}`
+      ? `/design/${design.slug}?garment=${heroGarment.slug}&color=${encodeURIComponent(color)}`
       : `/customize?mode=text&text=${encodeURIComponent(text)}&garment=${heroGarment.slug}&color=${encodeURIComponent(color)}`;
 
   return (

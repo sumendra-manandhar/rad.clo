@@ -127,7 +127,7 @@ export default async function Home() {
                 {[...row, ...row].map((d, i) => (
                   <Link
                     key={`${d.id}-${i}`}
-                    href={`/customize?design=${d.slug}`}
+                    href={`/design/${d.slug}`}
                     className="group relative shrink-0 w-44 sm:w-52 aspect-square rounded-[24px] bg-white p-5 transition-transform duration-300 hover:-rotate-3 hover:scale-105"
                     aria-hidden={i >= row.length}
                     tabIndex={i >= row.length ? -1 : undefined}

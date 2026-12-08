@@ -40,7 +40,7 @@ export default function TiltCard({
   return (
     <Link
       ref={ref}
-      href={`/customize?design=${design.slug}`}
+      href={`/design/${design.slug}`}
       onPointerMove={onMove}
       onPointerLeave={reset}
       className={`group block [perspective:900px] ${className}`}

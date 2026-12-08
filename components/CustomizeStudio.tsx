@@ -2,13 +2,17 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useSearchParams } from "next/navigation";
+import Link from "next/link";
+import { DRAFT_KEY } from "@/lib/studio-draft";
+import { useRouter, useSearchParams } from "next/navigation";
 import dynamic from "next/dynamic";
 import ArtworkEditor from "@/components/ArtworkEditor";
 import type { ArtEdit } from "@/lib/artwork-edit";
 import {
   ArrowLeft,
   Images,
+  Truck,
+  PhoneCall,
   Upload,
   Type,
   Trash2,
@@ -54,6 +58,7 @@ import {
   garmentModel,
   visibleGarments,
   visibleLocations,
+  FREE_SHIPPING_FROM,
   type Pricing,
 } from "@/lib/garments";
 import {
@@ -81,7 +86,6 @@ import {
 import { useCart } from "@/lib/cart-context";
 import { SizeChartButton } from "@/components/SizeChart";
 import PositionGuide from "@/components/PositionGuide";
-import { PrintAreasLegend } from "@/components/PrintAreas";
 import {
   DEFAULT_TEXT_STYLE,
   FONT_GROUPS,
@@ -225,7 +229,6 @@ const stepKey = (ls: Layer[]) =>
     })
   );
 
-const DRAFT_KEY = "radclo:studio-draft";
 type Draft = { garment: string; color: string; size: string; qty: number; layers: Layer[] };
 
 /** Normalises any uploaded image (incl. SVG) to a PNG data URL, max 2048px. */
@@ -271,15 +274,23 @@ export default function CustomizeStudio({
   categories,
   designs,
   pricing,
+  productSlug,
 }: {
   categories: Category[];
   designs: Design[];
   pricing: Pricing;
+  /** Product page for a store design (/design/<slug>): view and buy it; Customize opens the studio */
+  productSlug?: string;
 }) {
   const params = useSearchParams();
-  const { addItem } = useCart();
+  const router = useRouter();
+  const { addItem, removeItem } = useCart();
+  /** Editing an item from the cart (/customize?edit=<id>): Add to cart replaces it */
+  const editing = useRef(params.get("edit"));
+  const productPage = !!productSlug;
 
-  const initialDesign = designs.find((d) => d.slug === params.get("design") || d.id === params.get("design"));
+  const wanted = productSlug ?? params.get("design");
+  const initialDesign = designs.find((d) => d.slug === wanted || d.id === wanted);
   const mode = params.get("mode");
 
   // Only garments and print areas the admin has enabled.
@@ -318,7 +329,8 @@ export default function CustomizeStudio({
         ]
       : []
   );
-  const [editorOpen, setEditorOpen] = useState(!initialDesign);
+  // The studio (/customize) always opens ready to edit; the product page shows the design to buy
+  const [editorOpen, setEditorOpen] = useState(!productPage);
 
   // ── Undo / redo ──────────────────────────────────────────────────────────
   // A burst of changes (one drag, typing a word) becomes one undo step.
@@ -436,7 +448,7 @@ export default function CustomizeStudio({
   const [selected, setSelected] = useState<string | null>(layers[0]?.id ?? null);
   const [tab, setTab] = useState<Tab>(mode === "upload" ? "upload" : mode === "text" ? "text" : "store");
   // Editor side panel: add artwork, manage what's on the shirt, or pick the shirt itself.
-  const [panel, setPanel] = useState<"add" | "designs" | "shirt">(initialDesign && !mode ? "designs" : "add");
+  const [panel, setPanel] = useState<"add" | "designs" | "shirt">("add");
   // Print area new designs go to (null = the main area of the side being viewed).
   const [addTo, setAddTo] = useState<string | null>(null);
   /** Cinematic camera loop round the garment: 0 = off, a new number restarts it */
@@ -650,7 +662,8 @@ export default function CustomizeStudio({
   // Shown after the visitor picks the area, gone once they rotate or zoom the
   // garment. Hidden in the order preview snapshot, the showcase and its video.
   const outlineArea =
-    !hint || !addTo || status === "adding" || showcase || recording || panel !== "add" || layers.some((l) => l.area === addTarget.id)
+    // Studio only: the product page just zooms to the designs that are there
+    !editorOpen || !hint || !addTo || status === "adding" || showcase || recording || panel !== "add" || layers.some((l) => l.area === addTarget.id)
       ? null
       : addTarget;
   const outlineOnDark = readableOn(color) === "#ffffff";
@@ -830,7 +843,7 @@ export default function CustomizeStudio({
 
   // ── Draft: designs started from a blank shirt survive a refresh ──────────
   // (Store-design links always open that design instead.)
-  const draftable = !initialDesign && !params.get("text");
+  const draftable = !productPage && !initialDesign && !params.get("text");
   const [restored, setRestored] = useState(false);
   const draftLoaded = useRef(false);
   const restoreDraft = () => {
@@ -852,7 +865,7 @@ export default function CustomizeStudio({
     setColor(colorFor(pricing, draftGarment, d.color));
     if (SIZES.includes(d.size)) setSize(d.size);
     if (d.qty > 0) setQty(Math.min(500, d.qty));
-    setPanel("designs");
+    setPanel("add");
     setRestored(true);
   };
   useEffect(() => {
@@ -900,7 +913,10 @@ export default function CustomizeStudio({
         if (layer.type === "gallery") {
           artworkUrl = designById(layer.designId)!.image;
         } else {
-          artworkUrl = uploadedUrls.current.get(layer.src) ?? (await uploadImage(layer.src, "artwork"));
+          // Artwork that's already uploaded (e.g. a cart item being edited) is reused as is
+          artworkUrl = !layer.src.startsWith("data:")
+            ? layer.src
+            : uploadedUrls.current.get(layer.src) ?? (await uploadImage(layer.src, "artwork"));
           uploadedUrls.current.set(layer.src, artworkUrl);
         }
         const areaFee = charged.has(loc.id) ? 0 : pricing.location[loc.id];
@@ -927,6 +943,11 @@ export default function CustomizeStudio({
         } catch {
           // the preview is a nice-to-have
         }
+      }
+      // Editing a cart item: this replaces it (removed first, so it isn't merged into itself)
+      if (editing.current) {
+        removeItem(editing.current);
+        editing.current = null;
       }
       addItem({
         garment: g.slug,
@@ -1074,6 +1095,7 @@ export default function CustomizeStudio({
           onClick={() => {
             // The edit tools are in the side panel, so leave full screen first
             setFull(false);
+            setEditorOpen(true);
             setPanel("designs");
           }}
           className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-lime text-ink text-xs font-semibold px-3 py-2 hover:bg-white transition-colors"
@@ -1102,7 +1124,57 @@ export default function CustomizeStudio({
     </button>
   );
 
-  const viewer = (dark: boolean) => (
+  // Full-screen 3D on desktop: a floating guide to move designs while watching the shirt —
+  // large by default, can be made compact or tucked away
+  const floatingGuide =
+    full &&
+    (fullGuide === "hidden" ? (
+              <button
+                onClick={() => setFullGuide("large")}
+                className="hidden lg:inline-flex absolute left-4 top-4 z-20 items-center gap-2 rounded-full bg-white text-ink pl-3 pr-4 py-2 text-xs font-semibold shadow-2xl hover:bg-lime transition-colors"
+              >
+                <LayoutGrid className="w-4 h-4" /> Show position guide
+              </button>
+            ) : (
+              <div
+                className={`hidden lg:flex flex-col absolute left-4 top-4 z-20 max-h-[calc(100%-6rem)] rounded-3xl bg-white/95 backdrop-blur text-ink shadow-2xl ${
+                  fullGuide === "large" ? "w-[min(40vw,600px)]" : "w-80"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-muted">Position guide · {g.label}</p>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => setFullGuide(fullGuide === "large" ? "small" : "large")}
+                      title={fullGuide === "large" ? "Make it smaller" : "Make it bigger"}
+                      aria-label={fullGuide === "large" ? "Make the guide smaller" : "Make the guide bigger"}
+                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-paper"
+                    >
+                      {fullGuide === "large" ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                    </button>
+                    <button
+                      onClick={() => setFullGuide("hidden")}
+                      title="Hide the guide"
+                      aria-label="Hide the guide"
+                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-paper"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div className="min-h-0 overflow-y-auto px-4 pb-4">
+                  {positionGuide}
+                  <p className="text-[11px] text-muted text-center mt-2">
+                    {sel ? "Drag to move · drag onto another area to move it · corners resize" : "Drag a design to move it · drop it on another area"}
+                  </p>
+                  {selectionBar("flex mt-3")}
+                </div>
+              </div>
+            ));
+
+  const viewer = (dark: boolean) => {
+    const pillAreas = editorOpen ? locations : locations.filter((l) => layers.some((x) => x.area === l.id));
+    return (
     <div ref={viewerRef} className="absolute inset-0">
       {/* Dark stage: a soft pool of light behind the garment and a glow on the
           floor under it, so even a black tee stands out */}
@@ -1137,7 +1209,9 @@ export default function CustomizeStudio({
       />
       <PreviewCover dark={dark} hidden={previewReady} />
       {/* Phones spin the shirt by dragging (and it turns to the chosen print area), so these are desktop-only */}
-      {/* Print areas: pick one to zoom the 3D garment to it (and add the next design there) */}
+      {/* Print areas: pick one to zoom the 3D garment to it (and add the next design there).
+          The product page only offers areas that have a design. */}
+      {(dark || pillAreas.length > 0) && (
       <div className="hidden lg:flex absolute top-4 left-1/2 -translate-x-1/2 z-10 gap-1.5 flex-wrap justify-center max-w-[calc(100%-7rem)]">
         <button
           onClick={() => {
@@ -1153,7 +1227,7 @@ export default function CustomizeStudio({
         >
           Whole
         </button>
-        {locations.map((l) => {
+        {pillAreas.map((l) => {
           const on = (sel ? sel.area : addTo) === l.id;
           const filled = layers.some((x) => x.area === l.id);
           return (
@@ -1188,6 +1262,7 @@ export default function CustomizeStudio({
           );
         })}
       </div>
+      )}
       {/* Showcase: one cinematic camera move round the garment, and a clip of it to save */}
       <div className="absolute right-3 bottom-3 lg:right-4 lg:bottom-4 flex gap-1.5">
         <button
@@ -1211,7 +1286,7 @@ export default function CustomizeStudio({
         </button>
       </div>
       {/* Garment switcher: top on phones (the 3D/Guide toggle sits bottom-left), bottom on desktop */}
-      {garments.length > 1 && (
+      {garments.length > 1 && editorOpen && (
         <div className="absolute inset-x-14 top-3 lg:inset-x-3 lg:top-auto lg:bottom-4 flex justify-center pointer-events-none">
           <div
             role="radiogroup"
@@ -1247,6 +1322,7 @@ export default function CustomizeStudio({
       )}
     </div>
   );
+  };
 
   const options = (
     <>
@@ -1284,31 +1360,43 @@ export default function CustomizeStudio({
           ))}
         </div>
       </Section>
-      <Section title="Size & quantity">
-        <div className="-mt-1 mb-2.5">
-          <SizeChartButton garments={garments} garment={garment} />
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {SIZES.map((s) => (
+      <Section title={`Size · ${size}${qty > 1 ? ` · ${qty} pcs` : ""}`} aside={<SizeChartButton garments={garments} garment={garment} />}>
+        {/* Sizes and quantity on one row */}
+        <div className="flex items-center gap-2">
+          <div className="grid grid-cols-5 gap-1.5 flex-1 min-w-0">
+            {SIZES.map((s) => (
+              <button
+                key={s}
+                onClick={() => setSize(s)}
+                aria-pressed={size === s}
+                className={`h-10 rounded-xl text-sm font-semibold border transition-colors ${
+                  size === s ? "bg-ink text-paper border-ink" : "bg-white border-line hover:border-ink/40"
+                }`}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+          <span className="shrink-0 inline-flex items-center h-10 rounded-xl border border-line bg-white" title="Quantity">
             <button
-              key={s}
-              onClick={() => setSize(s)}
-              className={`w-11 h-10 rounded-xl text-sm font-semibold border transition-colors ${
-                size === s ? "bg-ink text-paper border-ink" : "bg-white border-line hover:border-ink/40"
-              }`}
+              onClick={() => setQty((q) => Math.max(1, q - 1))}
+              disabled={qty <= 1}
+              className="w-8 h-full flex items-center justify-center rounded-l-xl hover:bg-paper disabled:opacity-30"
+              aria-label="Decrease quantity"
             >
-              {s}
+              <Minus className="w-3.5 h-3.5" />
             </button>
-          ))}
-        </div>
-        <div className="inline-flex items-center border border-line rounded-full mt-3 bg-white">
-          <button onClick={() => setQty((q) => Math.max(1, q - 1))} className="p-2" aria-label="Decrease quantity">
-            <Minus className="w-4 h-4" />
-          </button>
-          <span className="w-8 text-center font-semibold text-sm">{qty}</span>
-          <button onClick={() => setQty((q) => Math.min(500, q + 1))} className="p-2" aria-label="Increase quantity">
-            <Plus className="w-4 h-4" />
-          </button>
+            <span className="w-7 text-center font-semibold text-sm tabular-nums" aria-label={`Quantity ${qty}`}>
+              {qty}
+            </span>
+            <button
+              onClick={() => setQty((q) => Math.min(500, q + 1))}
+              className="w-8 h-full flex items-center justify-center rounded-r-xl hover:bg-paper"
+              aria-label="Increase quantity"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </span>
         </div>
       </Section>
     </>
@@ -1329,30 +1417,286 @@ export default function CustomizeStudio({
   );
 
   // ── Product view: store design at its fixed spot (or a summary) ─────────
+  /** Product page → the 3D studio with this design, garment, colour and size */
+  const openStudio = (slug?: string) => {
+    if (!productPage) return setEditorOpen(true);
+    const q = new URLSearchParams({ garment, color, size });
+    if (slug) q.set("design", slug);
+    router.push(`/customize?${q}`);
+  };
+
+  /** Product page: puts another store design on the garment, in place */
+  const swapDesign = (d: Design) => {
+    const img = new Image();
+    const apply = (aspect: number) => {
+      const spot = fixedPrintFor(locations.map((l) => l.id), aspect, shape);
+      const loc = getLocation(spot.location, shape)!;
+      setLayersSilently(() => [
+        { id: newId(), type: "gallery", designId: d.id, area: spot.location, aspect, box: toGuideBox(loc, spot.placement) } as Layer,
+      ]);
+      setSelected(null);
+      const q = new URLSearchParams({ garment, color });
+      window.history.replaceState(null, "", `/design/${d.slug}?${q}`);
+    };
+    img.onload = () => apply(img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 1);
+    img.onerror = () => apply(1);
+    img.src = d.image;
+  };
+
+  /** Blank garment: the three ways to make it, each opening the studio there. `bar` = slim row under the 3D */
+  const startCard = (bar: boolean) => (
+    <div className={`relative overflow-hidden rounded-3xl bg-ink text-paper ${bar ? "p-3 pl-5 flex items-center gap-4 shadow-xl" : "p-5 sm:p-6"}`}>
+      <div className="absolute -right-16 -top-20 w-60 h-60 rounded-full bg-lime/25 blur-3xl pointer-events-none" />
+      <div className="relative shrink-0">
+        <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-paper/50">Start here</p>
+        <p className={`font-display font-bold ${bar ? "text-lg leading-tight" : "text-xl sm:text-2xl mt-1"}`}>How do you want to make it?</p>
+      </div>
+      <div className={`relative grid grid-cols-3 gap-2 ${bar ? "flex-1" : "mt-4"}`}>
+        {(
+          [
+            ["store", "Pick a design", "From our drops", Images],
+            ["upload", "Upload art", "Logo, drawing, photo", Upload],
+            ["text", "Write text", "English or नेपाली", Type],
+          ] as const
+        ).map(([m, label, sub, Icon]) => (
+          <button
+            key={m}
+            onClick={() => {
+              setTab(m);
+              setPanel("add");
+              setEditorOpen(true);
+            }}
+            className={`group flex rounded-2xl border border-white/10 bg-white/5 text-left transition-colors hover:bg-lime hover:text-ink hover:border-lime ${
+              bar ? "items-center gap-2.5 p-2" : "flex-col items-start gap-2 p-3"
+            }`}
+          >
+            <span className="w-9 h-9 shrink-0 rounded-xl bg-lime text-ink flex items-center justify-center group-hover:bg-ink group-hover:text-lime transition-colors">
+              <Icon className="w-4.5 h-4.5" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold leading-tight">{label}</span>
+              <span className="block text-[11px] text-paper/50 group-hover:text-ink/60 mt-0.5 truncate">{sub}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   if (!editorOpen) {
     const single = isFixedStorePrint && fixed!.layer.type === "gallery" ? designById(fixed!.layer.designId) : null;
+    const singleCategory = single ? categories.find((c) => c.slug === single.category)?.name ?? "Designs" : "";
+    // Product page: the other prints in this design's category, to try on the same garment
+    const related = productPage && single ? designs.filter((d) => d.category === single.category) : [];
+    const printFee = pricing.location[fixedSpot.location] ?? 0;
+    const printWhere = getLocation(fixedSpot.location, shape);
+    const printWidth = (fixedSpot.placement.w * (printWhere?.inches.w ?? 13)).toFixed(0);
     return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8">
-        <div className="grid lg:grid-cols-[1.15fr_1fr] gap-8 items-start">
-          <div className="relative rounded-[2rem] bg-white border border-line overflow-hidden h-[52vh] min-h-80 max-h-[460px] sm:h-[600px] sm:max-h-none lg:sticky lg:top-24">
-            <div className="absolute inset-0 grain opacity-60 pointer-events-none" />
-            {viewer(false)}
+      <div>
+        {/* Full-width hero on a soft gradient: the 3D garment, with everything to buy it in a floating card */}
+        <section className="relative bg-linear-to-br from-white via-[#f3f6fa] to-[#d9e2ee]">
+          <div className="absolute inset-0 grain opacity-50 pointer-events-none" />
+          <div className="relative max-w-7xl mx-auto px-4 sm:px-6 py-4 lg:py-4 lg:flex lg:items-start lg:gap-8">
+          {/* The 3D stage. "Full screen" here opens it as a large try-on window over the page,
+              with the colour, size and the other prints to switch between. The wrappers stay in
+              place in both modes (display: contents when closed) so the 3D view isn't rebuilt. */}
+          <div
+            className={
+              full
+                ? "fixed inset-0 z-[70] bg-ink/60 backdrop-blur-sm flex items-center justify-center p-2 sm:p-6 animate-in fade-in duration-200"
+                : "relative h-[56vh] min-h-80 max-h-[520px] sm:h-[600px] sm:max-h-none lg:flex-1 lg:min-w-0 lg:sticky lg:top-20 lg:h-[calc(100vh-7rem)] lg:max-h-[860px] lg:min-h-[600px]"
+            }
+            onClick={full ? (e) => e.target === e.currentTarget && setFull(false) : undefined}
+          >
+            <div
+              className={
+                full
+                  ? "relative w-full max-w-[1400px] h-[calc(100dvh-1rem)] sm:h-[calc(100dvh-3rem)] max-h-[920px] rounded-[2rem] bg-paper shadow-2xl overflow-hidden flex flex-col lg:flex-row animate-in zoom-in-95 duration-200"
+                  : "contents"
+              }
+              role={full ? "dialog" : undefined}
+              aria-modal={full || undefined}
+              aria-label={full ? "Try on designs" : undefined}
+            >
+              <div className={full ? "relative flex-1 min-h-[45%] bg-white" : "absolute inset-0"}>
+                {full && <div className="absolute inset-0 grain opacity-60 pointer-events-none" />}
+                {viewer(false)}
+                {fullButton(false)}
+                {!full && !printed.length && (
+                  <div className="hidden lg:block absolute z-10 bottom-4 left-1/2 -translate-x-1/2 w-[min(720px,calc(100%-6rem))]">
+                    {startCard(true)}
+                  </div>
+                )}
+              </div>
+              {full && (
+                <aside className="lg:w-[420px] shrink-0 max-h-[55%] lg:max-h-none flex flex-col bg-white border-t lg:border-t-0 lg:border-l border-line">
+                  <div className="flex items-start justify-between gap-3 px-5 pt-5">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-muted">{singleCategory || "Your design"} · {g.label}</p>
+                      <h2 className="font-display text-2xl font-bold tracking-tight truncate mt-0.5">
+                        {single ? single.name : `Your ${g.label.toLowerCase()}`}
+                      </h2>
+                      <p className="font-display text-xl font-bold mt-1">{formatPrice(unitPrice * qty)}</p>
+                    </div>
+                    <button
+                      onClick={() => setFull(false)}
+                      aria-label="Close"
+                      className="shrink-0 w-10 h-10 rounded-full bg-paper flex items-center justify-center hover:bg-line"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
+                    {/* The artwork itself, big, next to how it looks on the garment */}
+                    {single ? (
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-widest text-muted mb-2">The print</p>
+                        <div className="rounded-2xl bg-paper p-4">
+                          {/* eslint-disable-next-line @next/next/no-img-element -- admin-uploaded images */}
+                          <img src={single.image} alt={single.name} className="w-full max-h-72 object-contain mx-auto" />
+                        </div>
+                        <p className="text-xs text-muted mt-2">
+                          {printWhere?.label} · {printWidth}″ wide · {g.fabric}
+                        </p>
+                      </div>
+                    ) : (
+                      printed.length > 0 && (
+                        <ul className="space-y-1 text-sm">
+                          {printed.map((p) => (
+                            <li key={p.layer.id} className="truncate">
+                              <span className="font-semibold">{p.loc.label}:</span> {nameOf(p.layer)}
+                            </li>
+                          ))}
+                        </ul>
+                      )
+                    )}
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-widest text-muted mb-2">Colour · {colorLabel(color, colors)}</p>
+                      <div className="flex flex-wrap gap-2">
+                        {colors.map((c) => (
+                          <button
+                            key={c.hex}
+                            onClick={() => setColor(c.hex)}
+                            title={c.label}
+                            aria-label={c.label}
+                            className={`w-8 h-8 rounded-full border transition-transform ${
+                              color === c.hex ? "ring-2 ring-ink ring-offset-2 scale-105" : "border-black/15 hover:scale-105"
+                            }`}
+                            style={{ backgroundColor: c.hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-widest text-muted mb-2">Size</p>
+                      <div className="flex items-center gap-1.5">
+                        {SIZES.map((sz) => (
+                          <button
+                            key={sz}
+                            onClick={() => setSize(sz)}
+                            className={`flex-1 h-9 rounded-xl text-xs font-semibold border transition-colors ${
+                              size === sz ? "bg-ink text-paper border-ink" : "bg-white border-line hover:border-ink/40"
+                            }`}
+                          >
+                            {sz}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="px-5 pb-5 pt-3 border-t border-line flex items-center gap-2">
+                    <button
+                      onClick={handleAdd}
+                      disabled={status === "adding"}
+                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-full bg-lime text-ink font-semibold text-sm py-3.5 hover:bg-ink hover:text-lime transition-colors disabled:opacity-60"
+                    >
+                      {status === "adding" ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : status === "added" ? (
+                        <Check className="w-4 h-4" />
+                      ) : (
+                        <ShoppingBag className="w-4 h-4" />
+                      )}
+                      {status === "added" ? "Added to cart" : `Add to cart · ${formatPrice(unitPrice * qty)}`}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setFull(false);
+                        openStudio(single?.slug);
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1.5 rounded-full border border-ink/20 px-4 py-3.5 text-sm font-semibold hover:border-ink"
+                    >
+                      <Pencil className="w-4 h-4" /> Customize
+                    </button>
+                  </div>
+                </aside>
+              )}
+            </div>
           </div>
 
-          <div className="space-y-6">
+          {/* The floating card: grows with its content (the page scrolls, the garment stays in view) */}
+          <div className="relative mt-4 lg:mt-0 lg:w-[420px] lg:shrink-0 space-y-5 lg:space-y-4 p-5 sm:p-6 rounded-3xl border border-white bg-white/85 backdrop-blur-xl shadow-[0_24px_60px_-24px_rgba(15,23,42,0.35)]">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-widest text-muted">
-                {single ? categories.find((c) => c.slug === single.category)?.name ?? "Design" : "Your design"}
+              {single ? (
+                <nav aria-label="Breadcrumb" className="text-xs font-semibold uppercase tracking-widest text-muted">
+                  <Link href="/shop" className="hover:text-ink">
+                    Shop
+                  </Link>
+                  <span className="mx-1.5">/</span>
+                  <Link href={`/shop?category=${single.category}`} className="hover:text-ink">
+                    {singleCategory}
+                  </Link>
+                </nav>
+              ) : (
+                <p className="text-xs font-semibold uppercase tracking-widest text-muted">Your design</p>
+              )}
+              <div className="flex items-baseline justify-between gap-3 mt-1">
+                <h1 className="font-display text-3xl font-bold tracking-tight min-w-0">
+                  {single ? single.name : `${layers.length ? "Your custom" : "Design your own"} ${g.label.toLowerCase()}`}
+                </h1>
+                {(productPage || printed.length > 0) && (
+                  <span className="font-display text-2xl font-bold shrink-0">{formatPrice(unitPrice)}</span>
+                )}
+              </div>
+              {single?.description ? (
+                <p className={`text-muted mt-2 text-sm ${productPage ? "line-clamp-2" : ""}`}>{single.description}</p>
+              ) : (
+                !single &&
+                !printed.length && (
+                  <p className="text-sm text-muted mt-1.5">{g.fabric} · no minimum order</p>
+                )
+              )}
+              <p className={`mt-4 flex items-baseline gap-2 ${productPage || printed.length ? "hidden" : ""}`}>
+                <span className="font-display text-3xl font-bold">{formatPrice(unitPrice)}</span>
+                {!single && !printed.length && (
+                  <span className="text-sm text-muted">
+                    blank · prints from {formatPrice(Math.min(...locations.map((l) => pricing.location[l.id] ?? 0)))} per area
+                  </span>
+                )}
               </p>
-              <h1 className="font-display text-4xl md:text-5xl font-bold tracking-tight mt-1">
-                {single ? single.name : layers.length ? "Custom tee" : "Design your own"}
-              </h1>
-              {single?.description && <p className="text-muted mt-3">{single.description}</p>}
-              <p className="font-display text-3xl font-bold mt-4">{formatPrice(unitPrice)}</p>
             </div>
 
-            <div className="rounded-2xl bg-white border border-line p-4 text-sm">
-              {single ? (
+            {!single && !printed.length ? (
+              <div className="lg:hidden">{startCard(false)}</div>
+            ) : (
+            <div className="rounded-2xl bg-paper p-2.5 text-sm">
+              {single && productPage ? (
+                <div className="flex items-center gap-3">
+                  <span className="w-12 h-12 shrink-0 rounded-xl bg-white border border-line overflow-hidden">
+                    {/* eslint-disable-next-line @next/next/no-img-element -- admin-uploaded images */}
+                    <img src={single.image} alt={single.name} className="w-full h-full object-contain p-1.5" />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-[11px] font-bold uppercase tracking-widest text-muted">The print</span>
+                    <span className="block font-semibold">
+                      {printWhere?.label} · {printWidth}″ wide
+                    </span>
+                    <span className="block text-xs text-muted">Elsewhere, bigger or with your name? Customize it.</span>
+                  </span>
+                </div>
+              ) : single ? (
                 <p>
                   <span className="font-semibold">Print:</span>{" "}
                   {fixedSpot.location === "front" || fixedSpot.location === "back"
@@ -1367,44 +1711,104 @@ export default function CustomizeStudio({
                     </li>
                   ))}
                 </ul>
-              ) : (
-                <p className="text-muted">No designs yet.</p>
+              ) : null}
+              {!productPage && (
+                <button
+                  onClick={() => openStudio(single?.slug)}
+                  className="mt-3 inline-flex items-center gap-1.5 text-sm font-semibold border-b-2 border-ink pb-0.5 hover:text-flame hover:border-flame"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  {single ? "Customize — move it, resize it, add text or more prints" : "Edit in the studio"}
+                </button>
               )}
-              <button
-                onClick={() => setEditorOpen(true)}
-                className="mt-3 inline-flex items-center gap-1.5 text-sm font-semibold border-b-2 border-ink pb-0.5 hover:text-flame hover:border-flame"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                {single ? "Customize — move it, resize it, add text or more prints" : "Open the editor"}
-              </button>
             </div>
+            )}
 
-            <details className="group rounded-2xl bg-white border border-line">
-              <summary className="flex items-center justify-between gap-3 cursor-pointer list-none p-4 text-sm font-semibold [&::-webkit-details-marker]:hidden">
-                Where can I print? Print areas & sizes
-                <Plus className="w-4 h-4 shrink-0 transition-transform group-open:rotate-45" />
-              </summary>
-              <div className="px-4 pb-4 space-y-4">
-                <div className="rounded-xl bg-paper p-3">
-                  <PositionGuide readOnly locations={locations} color={color} layers={guideLayers} garment={garmentModel(g.slug)} />
-                </div>
-                <PrintAreasLegend locations={locations} prices={pricing.location} used={areasUsed.map((l) => l.id)} />
-                <p className="text-xs text-muted">
-                  Sizes are the largest print for each area and fit adult sizes S–2XL. Each area you use is charged
-                  once per shirt.
-                </p>
-              </div>
-            </details>
 
             <div className="space-y-5">{options}</div>
 
-            <div className="rounded-3xl bg-ink text-paper p-6">
-              <div className="text-paper/70">{priceLines}</div>
-              <div className="hidden lg:flex mt-5 pt-5 border-t border-paper/10 flex-col">{addButton}</div>
+            <div className="rounded-2xl bg-ink text-paper p-5 lg:p-4">
+
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="min-w-0">
+                  <span className="block text-sm font-semibold">
+                    Total{qty > 1 && <span className="text-paper/50 font-normal"> · {formatPrice(unitPrice)} × {qty}</span>}
+                  </span>
+                  {(
+                    <span className="block text-[11px] text-paper/50 truncate">
+                      {g.label} {formatPrice(pricing.garment[g.slug])}
+                      {areasUsed.map((l) => ` + ${l.label.toLowerCase()} print ${formatPrice(pricing.location[l.id])}`).join("")}
+                      {designFees > 0 && ` + design ${formatPrice(designFees)}`}
+                    </span>
+                  )}
+                </span>
+                <span className="font-display text-2xl font-bold shrink-0">{formatPrice(unitPrice * qty)}</span>
+              </div>
+              <div className="hidden lg:flex flex-col gap-2 mt-3">
+                {addButton}
+                <button
+                  onClick={() => openStudio(single?.slug)}
+                  className="inline-flex items-center justify-center gap-2 rounded-full border border-paper/25 py-3 text-sm font-semibold hover:bg-paper hover:text-ink transition-colors"
+                >
+                  <Pencil className="w-4 h-4" /> {productPage ? "Customize in 3D studio" : "Back to the studio"}
+                </button>
+              </div>
               {error && <p className="text-xs text-red-300 mt-3 text-center">{error}</p>}
+              <p className="mt-3 flex items-center justify-center gap-x-3 gap-y-1 flex-wrap text-[11px] text-paper/60">
+                <span className="inline-flex items-center gap-1.5">
+                  <PhoneCall className="w-3.5 h-3.5 text-lime" /> We confirm by phone first
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Truck className="w-3.5 h-3.5 text-lime" /> Free delivery over {formatPrice(FREE_SHIPPING_FROM)}
+                </span>
+              </p>
             </div>
           </div>
-        </div>
+          </div>
+        </section>
+
+        {related.length > 1 && (
+          <section className="max-w-7xl mx-auto px-4 sm:px-6 mt-12 mb-6">
+            <div className="flex items-end justify-between gap-4 mb-5">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-widest text-muted">Try another</p>
+                <h2 className="font-display text-2xl md:text-3xl font-bold tracking-tight mt-1">More from {singleCategory}</h2>
+              </div>
+              <Link href={`/shop?category=${single!.category}`} className="text-sm font-semibold border-b-2 border-ink pb-0.5 hover:text-flame hover:border-flame shrink-0">
+                See all
+              </Link>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              {related.map((d) => {
+                const on = d.id === single!.id;
+                return (
+                  <button
+                    key={d.id}
+                    onClick={() => {
+                      if (on) return;
+                      swapDesign(d);
+                      if (window.innerWidth < 1024) window.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
+                    aria-pressed={on}
+                    className={`group text-left rounded-2xl bg-white border p-2 transition-all ${
+                      on ? "border-ink ring-2 ring-ink" : "border-line hover:border-ink/40 hover:-translate-y-0.5"
+                    }`}
+                  >
+                    <span className="block aspect-square rounded-xl bg-paper overflow-hidden">
+                      {/* eslint-disable-next-line @next/next/no-img-element -- admin-uploaded images */}
+                      <img src={d.image} alt={d.name} loading="lazy" className="w-full h-full object-contain p-3 transition-transform duration-500 group-hover:scale-105" />
+                    </span>
+                    <span className="flex items-baseline justify-between gap-2 px-1 pt-2 pb-0.5">
+                      <span className="text-sm font-semibold truncate">{d.name}</span>
+                      {on && <span className="text-[10px] font-bold uppercase tracking-wider text-muted shrink-0">On shirt</span>}
+                    </span>
+                    <span className="block px-1 text-xs text-muted">{formatPrice(pricing.garment[g.slug] + printFee + d.price)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Phones: price, Customize and Add to cart stay in reach, above the tab bar */}
         <div className="lg:hidden fixed inset-x-3 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 rounded-2xl border border-line bg-paper/95 backdrop-blur-xl shadow-lg px-3 py-2 flex items-center gap-2">
@@ -1415,7 +1819,7 @@ export default function CustomizeStudio({
             <span className="block font-display font-bold leading-tight">{formatPrice(unitPrice * qty)}</span>
           </span>
           <button
-            onClick={() => setEditorOpen(true)}
+            onClick={() => openStudio(single?.slug)}
             className="shrink-0 inline-flex items-center gap-1.5 rounded-full border border-ink/20 px-4 py-3 text-sm font-semibold"
           >
             <Pencil className="w-4 h-4" /> Customize
@@ -1449,7 +1853,16 @@ export default function CustomizeStudio({
       {/* Top bar */}
       <header className="shrink-0 flex items-center justify-between gap-3 px-4 sm:px-6 h-16 border-b border-white/10">
         <button
-          onClick={() => setEditorOpen(false)}
+          onClick={() => {
+            setFull(false);
+            // Just a store design, unchanged: back to its product page (with more prints to try)
+            const store = isFixedStorePrint && fixed!.layer.type === "gallery" ? designById(fixed!.layer.designId) : null;
+            if (!productPage && store) {
+              router.push(`/design/${store.slug}?${new URLSearchParams({ garment, color })}`);
+              return;
+            }
+            setEditorOpen(false);
+          }}
           className="inline-flex items-center gap-2 text-sm font-semibold px-3 py-2 rounded-full hover:bg-white/10"
         >
           <ArrowLeft className="w-4 h-4" /> Done
@@ -1527,7 +1940,9 @@ export default function CustomizeStudio({
             {panel !== "designs" && selectionBar("flex lg:hidden")}
             {restored && (
               <div className="flex items-center justify-between gap-3 rounded-2xl bg-lime px-4 py-2.5 text-xs">
-                <span className="font-semibold">Welcome back — we kept your design.</span>
+                <span className="font-semibold">
+                  {params.get("edit") ? "Editing your cart item — Add to cart saves the changes." : "Welcome back — we kept your design."}
+                </span>
                 <span className="flex gap-3 shrink-0">
                   <button onClick={() => setRestored(false)} className="font-semibold underline">
                     OK
@@ -1852,50 +2267,7 @@ export default function CustomizeStudio({
           {viewer(true)}
           {/* Full-screen 3D on desktop: a floating guide to move designs while watching the shirt —
               large by default, can be made compact or tucked away */}
-          {full &&
-            (fullGuide === "hidden" ? (
-              <button
-                onClick={() => setFullGuide("large")}
-                className="hidden lg:inline-flex absolute left-4 top-4 z-20 items-center gap-2 rounded-full bg-white text-ink pl-3 pr-4 py-2 text-xs font-semibold shadow-2xl hover:bg-lime transition-colors"
-              >
-                <LayoutGrid className="w-4 h-4" /> Show position guide
-              </button>
-            ) : (
-              <div
-                className={`hidden lg:flex flex-col absolute left-4 top-4 z-20 max-h-[calc(100%-6rem)] rounded-3xl bg-white/95 backdrop-blur text-ink shadow-2xl ${
-                  fullGuide === "large" ? "w-[min(40vw,600px)]" : "w-80"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
-                  <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-muted">Position guide · {g.label}</p>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setFullGuide(fullGuide === "large" ? "small" : "large")}
-                      title={fullGuide === "large" ? "Make it smaller" : "Make it bigger"}
-                      aria-label={fullGuide === "large" ? "Make the guide smaller" : "Make the guide bigger"}
-                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-paper"
-                    >
-                      {fullGuide === "large" ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                    </button>
-                    <button
-                      onClick={() => setFullGuide("hidden")}
-                      title="Hide the guide"
-                      aria-label="Hide the guide"
-                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-paper"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-                <div className="min-h-0 overflow-y-auto px-4 pb-4">
-                  {positionGuide}
-                  <p className="text-[11px] text-muted text-center mt-2">
-                    {sel ? "Drag to move · drag onto another area to move it · corners resize" : "Drag a design to move it · drop it on another area"}
-                  </p>
-                  {selectionBar("flex mt-3")}
-                </div>
-              </div>
-            ))}
+          {floatingGuide}
           {stageSwitch}
           {fullButton(true)}
         </section>
@@ -2468,10 +2840,13 @@ function CurveIcon({ dir }: { dir: 1 | -1 }) {
   );
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+function Section({ title, aside, children }: { title: string; aside?: React.ReactNode; children: React.ReactNode }) {
   return (
     <section>
-      <h2 className="text-xs font-bold uppercase tracking-widest text-muted mb-2.5">{title}</h2>
+      <div className="flex items-center justify-between gap-3 mb-2.5">
+        <h2 className="text-xs font-bold uppercase tracking-widest text-muted">{title}</h2>
+        {aside}
+      </div>
       {children}
     </section>
   );
