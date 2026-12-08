@@ -1,20 +1,32 @@
 "use client";
 
-import { Fragment, useEffect, useRef } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import {
   GUIDE,
   PANELS,
-  PRINT_LOCATIONS,
   constrainToArea,
+  fitInside,
   isSmallArea,
+  areaNumber,
+  getLocation,
+  locationsFor,
   overflowsArea,
   type GuideBox,
   type PrintLocation,
 } from "@/lib/print-locations";
 import { readableOn } from "@/lib/text-art";
+import { PanelDrawing, type GarmentShape } from "@/components/GarmentDetails";
 
 /** `area` is the print-area id the design is locked inside (omitted for old orders). */
-export type GuideLayer = { id: string; src: string; box: GuideBox; aspect: number; area?: string };
+export type GuideLayer = {
+  id: string;
+  src: string;
+  box: GuideBox;
+  aspect: number;
+  area?: string;
+  /** An image (not text): only one image per print area */
+  image?: boolean;
+};
 
 type Props = {
   color: string;
@@ -31,6 +43,10 @@ type Props = {
   readOnly?: boolean;
   /** A design shown but not yet added (e.g. text being typed): not selectable */
   preview?: GuideLayer;
+  /** Which garment's outline to draw */
+  garment?: GarmentShape;
+  /** A design was dragged onto another print area and dropped there */
+  onMoveArea?: (id: string, area: string, box: GuideBox) => void;
 };
 
 const SNAP = 0.06; // radians — snaps rotation to 0°, 90°, 180°, 270°
@@ -61,7 +77,39 @@ type Drag = {
   dist: number;
   angle: number;
   unit: number; // canvas units per screen pixel
+  left: number; // guide's screen position
+  top: number;
+  /** Waiting to drop into an area that sits inside the current one (e.g. left chest on the full front) */
+  dwell: { area: string; timer: ReturnType<typeof setTimeout> } | null;
 };
+
+/** Where a dragged design is about to land */
+type Drop = { id: string; area: string; box: GuideBox; blocked?: boolean };
+
+const inside = (r: Frame, x: number, y: number) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+const contains = (a: Frame, b: Frame) => b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h;
+/** Guide units per inch on a print area's garment piece */
+const unitsPerInch = (loc: PrintLocation) => {
+  const p = PANELS.find((x) => x.id === loc.panel)!;
+  return p.rect.w / p.inches.w;
+};
+
+/**
+ * The box a design gets when dropped on `loc` at (x, y), centred on the drop
+ * point and kept inside the area.
+ */
+function dropBox(layer: GuideLayer, from: PrintLocation | undefined, loc: PrintLocation, x: number, y: number): GuideBox {
+  const at = { cx: x, cy: y, rotation: layer.box.rotation };
+  const fit = fitInside({ ...at, w: Infinity }, layer.aspect, loc.rect).w;
+  // Big → big (front ↔ back) keeps its real size; into a small area it fills
+  // the area; out of a small area into a big one it goes back to full size.
+  const same = from && !isSmallArea(from) ? (layer.box.w / unitsPerInch(from)) * unitsPerInch(loc) : fit;
+  const w = isSmallArea(loc) ? fit : Math.min(same, fit);
+  return constrainToArea({ ...at, w }, layer.aspect, loc.rect);
+}
+
+/** Wait before dropping into an area nested inside the current one, so repositioning on the front doesn't jump to the chest. */
+const NESTED_DWELL = 450;
 
 /**
  * The flat garment pattern (front, back, sleeves) with the print areas drawn
@@ -73,7 +121,7 @@ type Drag = {
  */
 export default function PositionGuide({
   color,
-  locations = PRINT_LOCATIONS,
+  locations: given,
   layers,
   selected,
   onSelect,
@@ -82,9 +130,18 @@ export default function PositionGuide({
   readOnly,
   activeArea,
   preview,
+  garment = "tee",
+  onMoveArea,
 }: Props) {
+  const locations = given ?? locationsFor(garment);
   const rootRef = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag | null>(null);
+  const [drop, setDropState] = useState<Drop | null>(null);
+  const dropRef = useRef<Drop | null>(null);
+  const setDrop = (d: Drop | null) => {
+    dropRef.current = d;
+    setDropState(d);
+  };
   const dark = readableOn(color) === "#ffffff"; // any colour, including admin-added ones
   const zone = dark ? "#ffd84a" : "#c99700";
   const panels = PANELS.filter((p) => locations.some((l) => l.panel === p.id));
@@ -92,7 +149,8 @@ export default function PositionGuide({
   const H = panels.some((p) => p.view === "left" || p.view === "right") ? GUIDE.h : 626;
   const used = new Set(layers.map((l) => l.area));
 
-  const areaOf = (layer: GuideLayer) => (layer.area ? PRINT_LOCATIONS.find((l) => l.id === layer.area) : undefined);
+  const areaOf = (layer: GuideLayer) =>
+    layer.area ? locations.find((l) => l.id === layer.area) ?? getLocation(layer.area, garment) : undefined;
   const whole: Frame = { x: 0, y: 0, w: GUIDE.w, h: H };
 
   // Keeps a design on its print area (or on the canvas for old orders).
@@ -123,7 +181,37 @@ export default function PositionGuide({
       dist: Math.hypot(e.clientX - cx, e.clientY - cy) || 1,
       angle: Math.atan2(e.clientY - cy, e.clientX - cx),
       unit,
+      left: rect.left,
+      top: rect.top,
+      dwell: null,
     };
+  };
+
+  /** The print area under the pointer that the design would move to, if any. */
+  const dropTarget = (d: Drag, x: number, y: number, retry: () => void): PrintLocation | null => {
+    const cur = areaOf(d.layer);
+    const hit = locations
+      .filter((l) => inside(l.rect, x, y))
+      .sort((a, b) => a.rect.w * a.rect.h - b.rect.w * b.rect.h)[0];
+    if (!onMoveArea || !cur || !hit || hit.id === cur.id) {
+      if (d.dwell) clearTimeout(d.dwell.timer);
+      d.dwell = null;
+      // Over its own area (or a gap): the design just moves
+      return null;
+    }
+    if (!contains(cur.rect, hit.rect)) return hit;
+    // Nested area: only after the pointer rests there a moment
+    if (d.dwell?.area === hit.id) return d.dwell.timer ? null : hit;
+    if (d.dwell) clearTimeout(d.dwell.timer);
+    const dwell: Drag["dwell"] = {
+      area: hit.id,
+      timer: setTimeout(() => {
+        dwell!.timer = 0 as unknown as ReturnType<typeof setTimeout>;
+        retry();
+      }, NESTED_DWELL),
+    };
+    d.dwell = dwell;
+    return null;
   };
 
   const move = (e: React.PointerEvent) => {
@@ -133,6 +221,19 @@ export default function PositionGuide({
     if (e.pointerType === "mouse" && e.buttons === 0) return end();
     const s = d.start;
     if (d.mode === "move") {
+      const x = (e.clientX - d.left) * d.unit;
+      const y = (e.clientY - d.top) * d.unit;
+      const { clientX, clientY, pointerType, buttons } = e;
+      const target = dropTarget(d, x, y, () => {
+        if (drag.current === d) move({ clientX, clientY, pointerType, buttons } as React.PointerEvent);
+      });
+      if (target) {
+        // One image per area: an image can't be dropped where another one is
+        const blocked = !!d.layer.image && layers.some((l) => l.id !== d.id && l.image && l.area === target.id);
+        setDrop({ id: d.id, area: target.id, box: dropBox(d.layer, areaOf(d.layer), target, x, y), blocked });
+        return;
+      }
+      if (dropRef.current) setDrop(null);
       onChange(d.id, constrain(d.layer, { ...s, cx: s.cx + (e.clientX - d.px) * d.unit, cy: s.cy + (e.clientY - d.py) * d.unit }));
     } else if (d.mode === "scale") {
       onChange(d.id, constrain(d.layer, { ...s, w: (s.w * Math.hypot(e.clientX - d.cx, e.clientY - d.cy)) / d.dist }));
@@ -145,12 +246,22 @@ export default function PositionGuide({
   };
 
   const end = () => {
+    const d = drag.current;
+    if (d?.dwell) clearTimeout(d.dwell.timer);
     drag.current = null;
+    const dr = dropRef.current;
+    if (dr) {
+      setDrop(null);
+      if (!dr.blocked) onMoveArea?.(dr.id, dr.area, dr.box);
+    }
   };
 
   // Safety net: any release anywhere ends a drag.
   useEffect(() => {
-    const stop = () => (drag.current = null);
+    const stop = () => {
+      if (drag.current?.dwell) clearTimeout(drag.current.dwell.timer);
+      drag.current = null;
+    };
     window.addEventListener("pointerup", stop);
     window.addEventListener("pointercancel", stop);
     return () => {
@@ -187,11 +298,21 @@ export default function PositionGuide({
       style={{ aspectRatio: `${GUIDE.w} / ${H}` }}
       onPointerDown={() => !readOnly && onSelect?.(null)}
     >
-      <svg viewBox={`0 0 ${GUIDE.w} ${H}`} className="absolute inset-0 w-full h-full" aria-hidden>
+      <svg
+        key={garment}
+        viewBox={`0 0 ${GUIDE.w} ${H}`}
+        className="absolute inset-0 w-full h-full animate-in fade-in zoom-in-95 duration-300"
+        aria-hidden
+      >
         {panels.map((p) => (
           <g key={p.id}>
-            <path d={p.outline} fill={color} stroke={dark ? "#ffffff30" : "#00000022"} strokeWidth="4" strokeLinejoin="round" />
-            {p.neck && <path d={p.neck} fill="none" stroke={dark ? "#ffffff30" : "#00000026"} strokeWidth="5" />}
+            <PanelDrawing
+              panel={p}
+              garment={garment}
+              fill={color}
+              line={dark ? "#ffffff38" : "#0000002e"}
+              shade={dark ? "#ffffff10" : "#0000000d"}
+            />
             <text
               x={p.rect.x + p.rect.w / 2}
               y={p.view === "front" || p.view === "back" ? p.rect.y + p.rect.h - 22 : p.rect.y + p.rect.h - 18}
@@ -208,8 +329,10 @@ export default function PositionGuide({
 
         {/* Print areas: numbered dashed boxes, matching PrintAreasLegend */}
         {locations.map((loc) => {
-          const n = PRINT_LOCATIONS.indexOf(loc) + 1;
-          const on = activeArea === loc.id;
+          const n = areaNumber(loc);
+          const target = drop?.area === loc.id;
+          const no = target && drop?.blocked;
+          const on = activeArea === loc.id || target;
           const { x, y, w, h } = loc.rect;
           return (
             <g key={loc.id}>
@@ -218,10 +341,10 @@ export default function PositionGuide({
                 y={y}
                 width={w}
                 height={h}
-                fill={on ? `${zone}26` : used.has(loc.id) ? `${zone}12` : "none"}
-                stroke={zone}
-                strokeWidth={on ? 4 : 3}
-                strokeDasharray="10 7"
+                fill={no ? "#ef444433" : target ? "#0ea5e933" : on ? `${zone}26` : used.has(loc.id) ? `${zone}12` : "none"}
+                stroke={no ? "#ef4444" : target ? "#0ea5e9" : zone}
+                strokeWidth={target ? 6 : on ? 4 : 3}
+                strokeDasharray={target ? undefined : "10 7"}
                 opacity={on || used.has(loc.id) ? 1 : 0.8}
               />
               {/* Number badge, matching the legend */}
@@ -308,7 +431,10 @@ export default function PositionGuide({
                 onPointerUp={end}
                 onPointerCancel={end}
                 className={`absolute pointer-events-auto outline-none ${readOnly ? "" : "cursor-move"}`}
-                style={{ ...boxStyle(layer.box, layer.aspect, crop ?? whole), opacity: onGarment ? 1 : 0.45 }}
+                style={{
+                  ...boxStyle(layer.box, layer.aspect, crop ?? whole),
+                  opacity: drop?.id === layer.id && !drop.blocked ? 0.2 : onGarment ? 1 : 0.45,
+                }}
               >
                 {art()}
                 {!onGarment && <span className="absolute inset-0 border-2 border-dashed border-red-500 pointer-events-none" />}
@@ -321,7 +447,7 @@ export default function PositionGuide({
                 onPointerUp={end}
                 onPointerCancel={end}
                 className="absolute z-10 cursor-move"
-                style={boxStyle(layer.box, layer.aspect, whole)}
+                style={{ ...boxStyle(layer.box, layer.aspect, whole), opacity: drop?.id === layer.id && !drop.blocked ? 0.2 : 1 }}
               >
                 {crop && art(true)}
                 {corners}
@@ -330,6 +456,33 @@ export default function PositionGuide({
           </Fragment>
         );
       })}
+
+      {/* Design being dragged to another print area: shown where it will land */}
+      {drop &&
+        (() => {
+          const layer = layers.find((l) => l.id === drop.id);
+          const loc = locations.find((l) => l.id === drop.area);
+          if (!layer || !loc) return null;
+          return (
+            <>
+              {!drop.blocked && (
+                <div className="absolute z-20 pointer-events-none" style={boxStyle(drop.box, layer.aspect, whole)}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={layer.src} alt="" className="w-full h-full object-contain drop-shadow-lg" />
+                  <span className="absolute inset-0 border-2 border-sky-500" />
+                </div>
+              )}
+              <div
+                className={`absolute z-30 pointer-events-none -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold text-white shadow-lg ${
+                  drop.blocked ? "bg-red-500" : "bg-sky-500"
+                }`}
+                style={{ left: pct(loc.rect.x + loc.rect.w / 2, GUIDE.w), top: `calc(${pct(loc.rect.y, H)} - 4px)` }}
+              >
+                {drop.blocked ? `${loc.label} already has a design` : `Move to ${loc.label}`}
+              </div>
+            </>
+          );
+        })()}
 
       {preview &&
         (() => {
@@ -359,3 +512,4 @@ function clampBox(b: GuideBox): GuideBox {
     w: Math.min(700, Math.max(18, b.w)),
   };
 }
+

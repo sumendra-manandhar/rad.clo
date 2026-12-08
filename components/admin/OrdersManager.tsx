@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { ChevronDown, Download, Phone, Mail, MapPin, Search } from "lucide-react";
 import { ORDER_STATUSES, type Order, type OrderStatus } from "@/lib/types";
-import { formatPrice } from "@/lib/garments";
+import { formatPrice, garmentModel } from "@/lib/garments";
 import { PLACEMENT_VERSION, areaSize, describePlacement, getLocation, placementFrame, toGuideBox } from "@/lib/print-locations";
 import PositionGuide from "@/components/PositionGuide";
 import { PageHeader, StatusBadge, inputCls } from "@/components/admin/ui";
@@ -126,10 +126,11 @@ export default function OrdersManager({
                                 </p>
                                 <PositionGuide
                                   readOnly
+                                  garment={garmentModel(it.garment)}
                                   color={it.color}
                                   layers={it.prints.flatMap((p, i) => {
                                     // New orders: relative to the print area; older ones: the whole piece.
-                                    const loc = placementFrame(p);
+                                    const loc = placementFrame(p, garmentModel(it.garment));
                                     return loc && p.placement
                                       ? [
                                           {
@@ -154,7 +155,7 @@ export default function OrdersManager({
                               <ol className="space-y-2">
                                 {it.prints.map((p, i) => {
                                   const loc = getLocation(p.location);
-                                  const frame = placementFrame(p);
+                                  const frame = placementFrame(p, garmentModel(it.garment));
                                   return (
                                     <li key={i} className="flex gap-3 rounded-xl bg-paper p-2.5">
                                       {/* eslint-disable-next-line @next/next/no-img-element */}

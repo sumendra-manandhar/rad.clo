@@ -45,12 +45,14 @@ export type PrintSpec = {
   /** Design price, plus the area fee for the first print on each area (set by the server) */
   price?: number;
   /**
+   * 4 = relative to the print area's box on this garment (the hoodie's full
+   * front is 13″ × 11″, above the pocket; Dec 2026 on).
    * 3 = placement is relative to the print area's box, full front/back
    * 13″ × 20″ (Oct 2026 on). 2 = the same, but full front/back were
    * 11″ × 17″. Older orders have none: their placement is relative to the
    * whole garment piece.
    */
-  v?: 2 | 3;
+  v?: 2 | 3 | 4;
 };
 
 export type CartItem = {

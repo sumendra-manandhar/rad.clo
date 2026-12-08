@@ -10,6 +10,7 @@ import {
   visibleGarments,
   visibleLocations,
   FREE_SHIPPING_FROM,
+  garmentModel,
   type Pricing,
 } from "@/lib/garments";
 
@@ -37,8 +38,9 @@ function useCountUp(target: number) {
 
 export default function PriceBuilder({ pricing }: { pricing: Pricing }) {
   const garments = visibleGarments(pricing);
-  const locations = visibleLocations(pricing);
   const [garment, setGarment] = useState(garments[0].slug);
+  // Areas as they are on this garment (the hoodie's full front stops above the pocket)
+  const locations = visibleLocations(pricing, garmentModel(garment));
   const [areas, setAreas] = useState<string[]>([locations[0].id]);
   const [qty, setQty] = useState(1);
 
@@ -72,8 +74,14 @@ export default function PriceBuilder({ pricing }: { pricing: Pricing }) {
           <p className="text-[11px] text-muted">{areas.length} area{areas.length === 1 ? "" : "s"} picked</p>
         </div>
         <div className="grid sm:grid-cols-[1.15fr_1fr] gap-4 mt-3 items-start">
-          <div className="rounded-2xl bg-paper p-3">
-            <PrintAreaPicker locations={locations} selected={areas} onToggle={toggle} prices={pricing.location} />
+          <div className="relative rounded-2xl bg-paper p-3">
+            <span
+              key={garment}
+              className="absolute right-3 top-3 z-10 rounded-full bg-ink text-white px-2.5 py-1 text-[11px] font-bold animate-in fade-in zoom-in-90 duration-300"
+            >
+              {garments.find((g) => g.slug === garment)?.label}
+            </span>
+            <PrintAreaPicker locations={locations} selected={areas} onToggle={toggle} prices={pricing.location} garment={garmentModel(garment)} />
           </div>
           <PrintAreasLegend locations={locations} prices={pricing.location} used={areas} onToggle={toggle} columns={1} />
         </div>
@@ -138,7 +146,7 @@ export default function PriceBuilder({ pricing }: { pricing: Pricing }) {
           className="relative group mt-auto pt-8 inline-flex"
         >
           <span className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-lime text-ink font-bold text-sm py-4 group-hover:bg-white transition-colors">
-            Design this tee <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
+            Design this {garmentModel(garment) === "hoodie" ? "hoodie" : "tee"} <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
           </span>
         </Link>
       </div>

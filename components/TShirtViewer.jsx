@@ -265,7 +265,7 @@ const SPIN_SECONDS = 1.1;
 const TURN = Math.PI * 2;
 const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
 
-function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEnd, onPrintLoaded, view = null, slant = 0, restDistance = null, spinDistance = null, color, prints, autoRotate = true, onReady, spin = 0, onSpinHalfway, onSelectPrint }) {
+function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEnd, onPrintLoaded, view = null, aimIn = null, slant = 0, restDistance = null, spinDistance = null, color, prints, autoRotate = true, onReady, spin = 0, onSpinHalfway, onSelectPrint }) {
   const cfg = MODELS[model] ?? MODELS.tee;
   const group = useRef();
   const camera = useThree((s) => s.camera);
@@ -407,7 +407,7 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
   // Scale every garment by its body (shoulder to hem), not its overall size,
   // so print areas show at the same size on every garment — unless that
   // would push a hood or outstretched sleeves out of frame.
-  const { scale, center, chestY } = useMemo(() => {
+  const { scale, center, chestY, yAt } = useMemo(() => {
     const box = new THREE.Box3().setFromObject(cloned);
     const size = box.getSize(new THREE.Vector3());
     const top = cfg.shoulderY ?? box.max.y;
@@ -416,8 +416,12 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
     const c = box.getCenter(new THREE.Vector3());
     // Where close zoom aims: the upper part of the full front/back print
     const chestY = (top - CHEST_IN * (body / cfg.lengthIn) - c.y) * s;
-    return { scale: s, center: c, chestY };
+    // Height for `inches` below the shoulder line (front prints sit `frontLiftIn` higher)
+    const yAt = (inches, front) => (top - (inches - (front ? cfg.frontLiftIn ?? 0 : 0)) * (body / cfg.lengthIn) - c.y) * s;
+    return { scale: s, center: c, chestY, yAt };
   }, [cloned, cfg]);
+  // Close zoom aims at the picked print area (e.g. the upper back), or the chest
+  const aimY = aimIn == null ? chestY : yAt(aimIn, view === "front");
 
   // Front-to-back extent of the fabric in 1-inch cells across the garment
   // (root space, x/y), built once per model from its vertices. Front and back
@@ -476,7 +480,8 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
 
     return prints
       .map((print) => {
-        const loc = getLocation(print.location);
+        // The hoodie has its own full front (above the pocket); placements are relative to it
+        const loc = getLocation(print.location, model === "hoodie" ? "hoodie" : "tee");
         if (!loc || !print.src) return null;
         const given = print.placement ?? { x: 0.5, y: 0.3, w: 0.5, rotation: 0 };
         // Cropped designs are drawn onto the whole area, which is projected as one.
@@ -601,7 +606,7 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
         };
       })
       .filter(Boolean);
-  }, [prints, panels, rootBox, cloned, cfg, surface]);
+  }, [prints, panels, rootBox, cloned, cfg, surface, model]);
 
   // Ready once the shirt and every print's artwork are loaded.
   const allLoaded = placements.every((p) => loadedSrcs.has(p.src));
@@ -609,7 +614,7 @@ function TShirtModel({ model = "tee", studio = false, showcase = 0, onShowcaseEn
   return (
     <group ref={group}>
       {allLoaded && <ReadySignal onReady={onReady} />}
-      {studio && showcase === 0 && <ChestZoom chestY={chestY} />}
+      {studio && showcase === 0 && <ChestZoom chestY={aimY} />}
       {showcase > 0 && <ShowcaseCamera key={showcase} chestY={chestY} onEnd={onShowcaseEnd} />}
       <primitive
         object={cloned}
@@ -755,14 +760,16 @@ function FitFov() {
 // ── Turns the camera to face a print location ────────────────────────────────
 const VIEW_ANGLE = { front: 0, back: Math.PI, left: Math.PI / 2, right: -Math.PI / 2 };
 
-function ViewFocus({ view, nonce }) {
+// `distance` (optional) also zooms the camera in or out to it, e.g. close in
+// on the left chest when the customer picks that print area.
+function ViewFocus({ view, nonce, distance }) {
   const camera = useThree((s) => s.camera);
   const controls = useThree((s) => s.controls);
   const target = useRef(null);
 
   useEffect(() => {
-    target.current = view ? VIEW_ANGLE[view] : null;
-  }, [view, nonce]);
+    target.current = view ? { theta: VIEW_ANGLE[view], dist: distance ?? null } : null;
+  }, [view, nonce, distance]);
 
   // Let the visitor take over as soon as they start dragging.
   useEffect(() => {
@@ -776,12 +783,16 @@ function ViewFocus({ view, nonce }) {
     if (target.current == null || !controls) return;
     const offset = camera.position.clone().sub(controls.target);
     const sph = new THREE.Spherical().setFromVector3(offset);
-    const diff = Math.atan2(Math.sin(target.current - sph.theta), Math.cos(target.current - sph.theta));
-    if (Math.abs(diff) < 0.003) {
+    const { theta, dist } = target.current;
+    const diff = Math.atan2(Math.sin(theta - sph.theta), Math.cos(theta - sph.theta));
+    const dd = dist == null ? 0 : dist - sph.radius;
+    if (Math.abs(diff) < 0.003 && Math.abs(dd) < 0.005) {
       target.current = null;
       return;
     }
-    sph.theta += diff * Math.min(1, dt * 6);
+    const k = Math.min(1, dt * 6);
+    sph.theta += diff * k;
+    sph.radius += dd * k;
     camera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(sph));
     controls.update();
   });
@@ -827,6 +838,8 @@ function ReadySignal({ onReady }) {
 // prints: [{ id?, location, src, placement }] — see lib/print-locations
 // view:   "front" | "back" | "left" | "right" — turns the camera to face it
 //         (bump viewNonce to re-focus the same view after the user dragged)
+// viewDistance: camera distance to glide to with it (zooms in on a print area)
+// viewAimIn: inches below the shoulder line that close zoom aims at (default: the chest)
 export default function TShirtViewer({
   model = "tee",
   studio = false,
@@ -840,11 +853,14 @@ export default function TShirtViewer({
   prints = [],
   view = null,
   viewNonce = 0,
+  viewDistance = null,
+  viewAimIn = null,
   autoRotate = true,
   onReady,
   spin,
   onSpinHalfway,
   onSelectPrint,
+  onInteract,
 }) {
   // Keep a stable ref to OrbitControls so we can set a fixed target once.
   // This prevents the camera from re-centering when the model or materials
@@ -871,6 +887,7 @@ export default function TShirtViewer({
   }, [autoRotate]);
 
   const handleControlsStart = () => {
+    onInteract?.();
     if (!autoRotate) return;
     setIsAutoRotating(false);
     if (autoRotateTimerRef.current) {
@@ -890,7 +907,8 @@ export default function TShirtViewer({
 
   return (
     <Canvas
-      shadows
+      // three 0.184 dropped soft shadow maps (and warns every frame); this is what it used anyway
+      shadows="percentage"
       // Adjusted camera to better frame the shirt by default. If you want
       // a tighter/looser framing, tweak the Z and Y values here.
       camera={{ position: CAMERA_POSITION, fov: FOV }}
@@ -948,6 +966,7 @@ export default function TShirtViewer({
           showcase={showcase}
           onShowcaseEnd={onShowcaseEnd}
           view={view}
+          aimIn={viewAimIn}
           slant={slant}
           restDistance={restDistance}
           spinDistance={spinDistance}
@@ -962,7 +981,7 @@ export default function TShirtViewer({
         />
       </Suspense>
 
-      <ViewFocus view={view} nonce={viewNonce} />
+      <ViewFocus view={view} nonce={viewNonce} distance={viewDistance} />
       <FitFov />
 
       {/* OrbitControls – drag pauses auto-rotation and it resumes after 10 seconds */}

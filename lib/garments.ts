@@ -1,5 +1,5 @@
 import type { GarmentColor, Settings } from "@/lib/types";
-import { PRINT_LOCATIONS } from "@/lib/print-locations";
+import { PRINT_LOCATIONS, locationsFor, type GarmentShape } from "@/lib/print-locations";
 
 export type Garment = {
   slug: string;
@@ -74,7 +74,7 @@ export function shippingFor(subtotal: number) {
 }
 
 /** Which 3D model the studio shows for a garment. */
-export const garmentModel = (slug: string): "tee" | "hoodie" => (slug === "hoodie" ? "hoodie" : "tee");
+export const garmentModel = (slug: string): GarmentShape => (slug === "hoodie" ? "hoodie" : "tee");
 
 export function getGarment(slug?: string | null) {
   return GARMENTS.find((g) => g.slug === slug) ?? GARMENTS[0];
@@ -155,8 +155,9 @@ export function visibleGarments(p: Pricing) {
   return garmentList(p).filter((g) => g.visible);
 }
 
-export function visibleLocations(p: Pricing) {
-  return PRINT_LOCATIONS.filter((l) => !p.hiddenLocations.includes(l.id));
+/** Print areas the admin offers, sized for `shape` (the hoodie's full front stops above the pocket). */
+export function visibleLocations(p: Pricing, shape: GarmentShape = "tee") {
+  return locationsFor(shape).filter((l) => !p.hiddenLocations.includes(l.id));
 }
 
 /** A visible garment by slug, falling back to the first visible one. */

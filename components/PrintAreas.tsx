@@ -1,8 +1,8 @@
 import { Check } from "lucide-react";
-import { GUIDE, PANELS, PRINT_LOCATIONS, areaSize, type PrintLocation } from "@/lib/print-locations";
+import { GUIDE, PANELS, areaNumber, areaSize, type PrintLocation } from "@/lib/print-locations";
 import { formatPrice } from "@/lib/garments";
+import { PanelDrawing, type GarmentShape } from "@/components/GarmentDetails";
 
-const areaNumber = (l: PrintLocation) => PRINT_LOCATIONS.indexOf(l) + 1;
 
 /**
  * Numbered list of print areas with their sizes and prices — the key to the
@@ -75,20 +75,28 @@ export function PrintAreaPicker({
   selected,
   onToggle,
   prices,
+  garment = "tee",
 }: {
   locations: PrintLocation[];
   selected: string[];
   onToggle: (id: string) => void;
   prices: Record<string, number>;
+  /** Which garment to draw (the print areas are the same) */
+  garment?: GarmentShape;
 }) {
   const panels = PANELS.filter((p) => locations.some((l) => l.panel === p.id));
   const H = panels.some((p) => p.view === "left" || p.view === "right") ? GUIDE.h : 626;
   return (
-    <svg viewBox={`0 0 ${GUIDE.w} ${H}`} className="w-full select-none" role="group" aria-label="Print areas">
+    <svg
+      key={garment}
+      viewBox={`0 0 ${GUIDE.w} ${H}`}
+      className="w-full select-none animate-in fade-in zoom-in-95 duration-300"
+      role="group"
+      aria-label={`Print areas on the ${garment}`}
+    >
       {panels.map((p) => (
         <g key={p.id}>
-          <path d={p.outline} fill="#ffffff" stroke="#11111122" strokeWidth="4" strokeLinejoin="round" />
-          {p.neck && <path d={p.neck} fill="none" stroke="#11111126" strokeWidth="5" />}
+          <PanelDrawing panel={p} garment={garment} fill="#ffffff" line="#11111126" shade="#1111110a" />
           <text
             x={p.rect.x + p.rect.w / 2}
             y={p.rect.y + p.rect.h - 20}

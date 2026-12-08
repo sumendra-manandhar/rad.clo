@@ -182,10 +182,41 @@ export const PRINT_LOCATIONS: PrintLocation[] = AREAS.map((a) => {
   return { ...a, view: p.view, rect: rectOn(p, a.inches.w, a.inches.h, a.top, a.cx) };
 });
 
+/** Which garment's print areas: the hoodie's full front stops above its pocket. */
+export type GarmentShape = "tee" | "hoodie";
+
+/**
+ * Areas that differ on a garment. On the hoodie the kangaroo pocket starts
+ * about 17″ below the shoulder line, so the full front ends at 16.5″
+ * (13″ × 11″) — the same spot as the top part of the tee's full front.
+ */
+const SHAPE_OVERRIDES: Record<GarmentShape, Record<string, Partial<Pick<PrintLocation, "inches" | "hint">>>> = {
+  tee: {},
+  hoodie: {
+    front: { inches: { w: 13, h: 11 }, hint: "Main graphic · above the pocket" },
+  },
+};
+
+const SHAPED: Record<GarmentShape, PrintLocation[]> = {
+  tee: PRINT_LOCATIONS,
+  hoodie: PRINT_LOCATIONS.map((l) => {
+    const o = SHAPE_OVERRIDES.hoodie[l.id];
+    if (!o) return l;
+    const inches = o.inches ?? l.inches;
+    return { ...l, ...o, inches, rect: rectOn(panel(l.panel), inches.w, inches.h, l.top, l.cx) };
+  }),
+};
+
+/** Every print area as it is on this garment (same ids, order and prices). */
+export const locationsFor = (shape: GarmentShape = "tee") => SHAPED[shape] ?? PRINT_LOCATIONS;
+
+/** Print-area number (1–6), the same on every garment */
+export const areaNumber = (loc: Pick<PrintLocation, "id">) => PRINT_LOCATIONS.findIndex((l) => l.id === loc.id) + 1;
+
 export const DEFAULT_LOCATION = "front";
 
 /** Current placement version (see PrintSpec.v). */
-export const PLACEMENT_VERSION = 3;
+export const PLACEMENT_VERSION = 4;
 
 /** Full front/back were 11″ × 17″ for version-2 placements. */
 const V2_INCHES: Record<string, { w: number; h: number }> = { front: { w: 11, h: 17 }, back: { w: 11, h: 17 } };
@@ -241,9 +272,13 @@ export function newPlacement(loc: PrintLocation, aspect: number): PrintPlacement
  * The fixed spot for store designs given which print areas are enabled:
  * the full front, or the same spot on the full back if the front is hidden.
  */
-export function fixedPrintFor(visibleIds: string[], aspect = 1): { location: string; placement: PrintPlacement } {
+export function fixedPrintFor(
+  visibleIds: string[],
+  aspect = 1,
+  shape: GarmentShape = "tee"
+): { location: string; placement: PrintPlacement } {
   const id = visibleIds.includes("front") || !visibleIds.length ? "front" : visibleIds.includes("back") ? "back" : visibleIds[0];
-  const loc = getLocation(id)!;
+  const loc = getLocation(id, shape)!;
   if (!isSmallArea(loc)) {
     return { location: id, placement: placementFromTop(loc, FIXED_PRINT_SPEC.widthIn, aspect, FIXED_PRINT_SPEC.topIn) };
   }
@@ -253,8 +288,8 @@ export function fixedPrintFor(visibleIds: string[], aspect = 1): { location: str
 /** Fixed spot on the front for a square design. */
 export const FIXED_PRINT = fixedPrintFor(["front"]);
 
-export function getLocation(id: string) {
-  return PRINT_LOCATIONS.find((l) => l.id === id);
+export function getLocation(id: string, shape: GarmentShape = "tee") {
+  return locationsFor(shape).find((l) => l.id === id);
 }
 
 /** The main area for each side of the shirt (where new designs are added). */
@@ -266,12 +301,16 @@ export const AREA_FOR_VIEW: Record<PrintView, string> = {
 };
 
 /**
- * The box a print's placement is relative to. Orders from before the print
- * areas existed (no `v`) were placed relative to the whole garment piece.
+ * The box a print's placement is relative to, on garment `shape`. Version 4
+ * uses the garment's own areas (hoodie full front 13″ × 11″); version 3 the
+ * tee's on every garment; version 2 the old 11″ × 17″ full front/back.
+ * Orders from before the print areas existed (no `v`) were placed relative
+ * to the whole garment piece.
  */
-export function placementFrame(print: Pick<PrintSpec, "location" | "v">): PrintLocation | undefined {
+export function placementFrame(print: Pick<PrintSpec, "location" | "v">, shape: GarmentShape = "tee"): PrintLocation | undefined {
+  if (print.v === PLACEMENT_VERSION) return getLocation(print.location, shape);
   const loc = getLocation(print.location);
-  if (!loc || print.v === PLACEMENT_VERSION) return loc;
+  if (!loc || print.v === 3) return loc;
   if (print.v === 2) return v2Frame(loc);
   const legacy = PANELS.find((p) => p.id === print.location);
   return legacy ? { ...loc, inches: legacy.inches, top: legacy.top, cx: legacy.cx, rect: legacy.rect } : loc;
@@ -410,3 +449,15 @@ export function describePlacement(loc: PrintLocation, p: PrintPlacement, aspect:
 
 /** "13″ × 20″" */
 export const areaSize = (loc: PrintLocation) => `${loc.inches.w}″ × ${loc.inches.h}″`;
+
+/**
+ * A placement saved with an older version, re-expressed against today's
+ * area on garment `shape`, keeping its real size and spot (used for carts
+ * saved before an update).
+ */
+export function currentPlacement(print: Pick<PrintSpec, "location" | "v" | "placement">, shape: GarmentShape = "tee"): PrintPlacement {
+  const now = getLocation(print.location, shape);
+  const frame = placementFrame(print, shape);
+  if (!now || !frame || frame === now) return print.placement;
+  return toPlacement(now, toGuideBox(frame, print.placement));
+}

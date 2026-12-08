@@ -51,6 +51,10 @@ export type TShirtViewerProps = {
   view?: PrintView | null;
   /** Change to re-focus the same view */
   viewNonce?: number;
+  /** Camera distance to glide to along with `view` (zooms in on a print area; home is about 3.3) */
+  viewDistance?: number | null;
+  /** Inches below the shoulder line that close zoom aims at (default: the chest) */
+  viewAimIn?: number | null;
   autoRotate?: boolean;
   /** Called once the shirt and every print's artwork are loaded and drawn */
   onReady?: () => void;
@@ -60,6 +64,8 @@ export type TShirtViewerProps = {
   onSpinHalfway?: () => void;
   /** Called with a print's id when the customer taps it on the shirt */
   onSelectPrint?: (id: string) => void;
+  /** The visitor starts rotating or zooming the garment */
+  onInteract?: () => void;
 };
 
 declare const TShirtViewer: React.FC<TShirtViewerProps>;

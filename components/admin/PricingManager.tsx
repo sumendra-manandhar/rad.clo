@@ -4,8 +4,9 @@ import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Eye, EyeOff, ImagePlus, Loader2, Plus, RotateCcw, X } from "lucide-react";
 import { COLORS, GARMENTS, formatPrice, type Pricing } from "@/lib/garments";
+import { PanelDrawing, type GarmentShape } from "@/components/GarmentDetails";
 import type { GarmentColor } from "@/lib/types";
-import { GUIDE, PANELS, PRINT_LOCATIONS, areaSize, type PrintLocation } from "@/lib/print-locations";
+import { GUIDE, PANELS, PRINT_LOCATIONS, areaSize, locationsFor, type PrintLocation } from "@/lib/print-locations";
 import { PageHeader, inputCls } from "@/components/admin/ui";
 
 type GarmentRow = { label: string; fabric: string; image: string; price: string; visible: boolean; colors: GarmentColor[] };
@@ -51,6 +52,8 @@ export default function PricingManager({ pricing }: { pricing: Pricing }) {
     setDirty(true);
   };
 
+  /** Which garment the print-area diagrams are drawn on */
+  const [shape, setShape] = useState<GarmentShape>("tee");
   const visibleGarmentCount = Object.values(garments).filter((g) => g.visible).length;
   const visibleAreaCount = Object.values(areas).filter((a) => a.visible).length;
 
@@ -133,17 +136,33 @@ export default function PricingManager({ pricing }: { pricing: Pricing }) {
       <section className="rounded-3xl bg-white border border-line p-5 sm:p-6 mt-6">
         <div className="flex items-baseline justify-between gap-3 mb-5">
           <h2 className="font-semibold">Print areas</h2>
-          <p className="text-xs text-muted">
-            {visibleAreaCount} of {PRINT_LOCATIONS.length} visible · each area is charged once per shirt
-          </p>
+          <div className="flex items-center gap-3">
+            <p className="text-xs text-muted">
+              {visibleAreaCount} of {PRINT_LOCATIONS.length} visible · each area is charged once per shirt
+            </p>
+            {/* Same areas on every garment; this only changes the drawing */}
+            <div className="inline-flex rounded-full bg-paper p-1 text-xs font-semibold" role="group" aria-label="Show areas on">
+              {(["tee", "hoodie"] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setShape(k)}
+                  aria-pressed={shape === k}
+                  className={`px-3 py-1 rounded-full transition-colors ${shape === k ? "bg-ink text-paper" : "hover:bg-line"}`}
+                >
+                  {k === "tee" ? "T-shirt" : "Hoodie"}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
         <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
-          {PRINT_LOCATIONS.map((l) => {
+          {locationsFor(shape).map((l) => {
             const row = areas[l.id];
             const last = row.visible && visibleAreaCount === 1;
             return (
               <div key={l.id} className={`rounded-2xl border p-4 transition-opacity ${row.visible ? "border-line" : "border-dashed border-line opacity-60"}`}>
-                <AreaDiagram loc={l} on={row.visible} />
+                <AreaDiagram loc={l} on={row.visible} garment={shape} />
                 <div className="flex items-center justify-between gap-2 mt-3">
                   <div>
                     <p className="font-semibold text-sm">
@@ -397,12 +416,17 @@ function PriceInput({ value, onChange }: { value: string; onChange: (v: string) 
 }
 
 /** The flat pattern with this area's box highlighted. */
-function AreaDiagram({ loc, on }: { loc: PrintLocation; on: boolean }) {
+function AreaDiagram({ loc, on, garment }: { loc: PrintLocation; on: boolean; garment: GarmentShape }) {
   const { x, y, w, h } = loc.rect;
   return (
-    <svg viewBox={`0 0 ${GUIDE.w} ${GUIDE.h}`} className="w-full aspect-square bg-paper rounded-xl" aria-hidden>
+    <svg
+      key={garment}
+      viewBox={`0 0 ${GUIDE.w} ${GUIDE.h}`}
+      className="w-full aspect-square bg-paper rounded-xl animate-in fade-in zoom-in-95 duration-300"
+      aria-hidden
+    >
       {PANELS.map((p) => (
-        <path key={p.id} d={p.outline} fill="#ffffff" stroke="#11111133" strokeWidth="5" strokeLinejoin="round" />
+        <PanelDrawing key={p.id} panel={p} garment={garment} fill="#ffffff" line="#11111133" shade="#1111110a" strokeWidth={5} />
       ))}
       <rect
         x={x}

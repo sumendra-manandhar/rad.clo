@@ -12,6 +12,7 @@ import {
   Upload,
   Type,
   Trash2,
+  X,
   ShoppingBag,
   Check,
   Loader2,
@@ -59,7 +60,6 @@ import {
   AREA_FOR_VIEW,
   FIXED_PRINT_SPEC,
   PLACEMENT_VERSION,
-  PRINT_LOCATIONS,
   areaSize,
   constrainToArea,
   coverWidth,
@@ -68,6 +68,9 @@ import {
   overflowsArea,
   fixedPrintFor,
   getLocation,
+  areaNumber,
+  isSmallArea,
+  type GarmentShape,
   newPlacement,
   toGuideBox,
   toPlacement,
@@ -93,7 +96,7 @@ import {
   type TextStyle,
 } from "@/lib/text-art";
 
-const PRINT_AREA_NUMBER = (l: PrintLocation) => PRINT_LOCATIONS.indexOf(l) + 1;
+const PRINT_AREA_NUMBER = areaNumber;
 
 const TShirtViewer = dynamic(() => import("@/components/TShirtViewer"), {
   ssr: false,
@@ -113,13 +116,79 @@ type Art =
 /** A design on the garment: artwork, the print area it's in and its box on the position guide. */
 type Layer = Art & { id: string; area: string; box: GuideBox; aspect: number };
 
-/** Keeps a layer on its print area (after its size, shape or rotation changes). */
-function refit<T extends Layer>(l: T): T {
-  const area = getLocation(l.area);
+/** Keeps a layer on its print area on garment `shape` (after its size, shape or rotation changes). */
+function refit<T extends Layer>(l: T, shape: GarmentShape): T {
+  const area = getLocation(l.area, shape);
   return area ? { ...l, box: constrainToArea(l.box, l.aspect, area.rect) } : l;
 }
 
+/**
+ * Re-fits a design when the garment changes (the hoodie's full front is
+ * shorter, above the pocket). A design that filled its area (or was scaled
+ * past it) fills the new one the same way; a smaller one keeps its size if it
+ * fits. Its top edge stays the same distance below the top of the area.
+ */
+function relayout<T extends Layer>(l: T, from: GarmentShape, to: GarmentShape): T {
+  const a = getLocation(l.area, from);
+  const b = getLocation(l.area, to);
+  if (!a || !b) return l;
+  if (a.rect.h === b.rect.h && a.rect.w === b.rect.w && a.rect.y === b.rect.y) return refit(l, to);
+  const fitA = fitInside({ ...l.box, w: Infinity }, l.aspect, a.rect).w;
+  const fitB = fitInside({ ...l.box, w: Infinity }, l.aspect, b.rect).w;
+  const w = l.box.w >= fitA * 0.97 ? l.box.w * (fitB / fitA) : l.box.w;
+  const hOld = l.box.w / (l.aspect || 1);
+  const hNew = w / (l.aspect || 1);
+  const topGap = l.box.cy - hOld / 2 - a.rect.y;
+  const box = { ...l.box, w, cy: b.rect.y + Math.max(0, topGap) + hNew / 2 };
+  return { ...l, box: constrainToArea(box, l.aspect, b.rect) };
+}
+
 const textKey = (a: { text: string; style: TextStyle }) => textArtKey(a.text, a.style);
+
+/**
+ * A dashed frame the size of a print area, projected onto the 3D garment so
+ * the customer sees exactly where the next design will go.
+ */
+function drawAreaOutline(inches: { w: number; h: number }, onDark: boolean) {
+  const k = 60; // px per inch
+  const w = Math.round(inches.w * k);
+  const h = Math.round(inches.h * k);
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const x = c.getContext("2d")!;
+  const col = onDark ? "#ffd84a" : "#b88a00";
+  x.fillStyle = onDark ? "rgba(255,216,74,0.10)" : "rgba(184,138,0,0.08)";
+  x.fillRect(0, 0, w, h);
+  const lw = Math.max(5, 0.09 * k);
+  x.strokeStyle = col;
+  x.lineWidth = lw;
+  x.setLineDash([0.45 * k, 0.3 * k]);
+  x.strokeRect(lw / 2, lw / 2, w - lw, h - lw);
+  // Solid corner brackets
+  x.setLineDash([]);
+  x.lineWidth = lw * 1.8;
+  const L = Math.min(0.9 * k, w / 3, h / 3);
+  const o = lw * 0.9;
+  for (const [cx, cy, dx, dy] of [
+    [o, o, 1, 1],
+    [w - o, o, -1, 1],
+    [o, h - o, 1, -1],
+    [w - o, h - o, -1, -1],
+  ]) {
+    x.beginPath();
+    x.moveTo(cx, cy + dy * L);
+    x.lineTo(cx, cy);
+    x.lineTo(cx + dx * L, cy);
+    x.stroke();
+  }
+  return c.toDataURL("image/png");
+}
+
+/** How close the 3D camera comes when a print area is picked (home is about 3.3) */
+const zoomFor = (loc: PrintLocation) =>
+  !isSmallArea(loc) ? 2.5 : loc.id === "upper-back" ? 1.6 : loc.view === "front" || loc.view === "back" ? 1.35 : 1.7;
+const HOME_ZOOM = 3.3;
 
 /** Length of the 3D showcase loop (SHOWCASE_SECONDS in TShirtViewer) */
 const SHOWCASE_SECONDS = 10;
@@ -215,16 +284,21 @@ export default function CustomizeStudio({
 
   // Only garments and print areas the admin has enabled.
   const garments = visibleGarments(pricing);
-  const locations = visibleLocations(pricing);
-  const fixedPrint = fixedPrintFor(locations.map((l) => l.id));
-
   const [garment, setGarment] = useState(garmentFor(pricing, params.get("garment")).slug);
+  // Print areas as they are on this garment (the hoodie's full front stops above the pocket)
+  const shape = garmentModel(garment);
+  const locations = visibleLocations(pricing, shape);
+  const fixedPrint = fixedPrintFor(locations.map((l) => l.id), 1, shape);
   const [color, setColor] = useState(() => colorFor(pricing, garment, params.get("color")));
   // Colours this garment comes in; switching garment keeps the colour if it can.
   const colors = garmentColors(pricing, garment);
   const pickGarment = (slug: string) => {
+    const from = garmentModel(garment);
+    const to = garmentModel(slug);
     setGarment(slug);
     setColor((c) => colorFor(pricing, slug, c));
+    // Designs re-fit the new garment's print areas
+    if (from !== to) setLayersSilently((prev) => prev.map((l) => relayout(l, from, to)));
   };
   const [size, setSize] = useState(SIZES.includes(params.get("size") || "") ? params.get("size")! : "M");
   const [qty, setQty] = useState(1);
@@ -239,7 +313,7 @@ export default function CustomizeStudio({
             designId: initialDesign.id,
             area: fixedPrint.location,
             aspect: 1,
-            box: toGuideBox(getLocation(fixedPrint.location)!, fixedPrint.placement),
+            box: toGuideBox(getLocation(fixedPrint.location, shape)!, fixedPrint.placement),
           },
         ]
       : []
@@ -348,9 +422,9 @@ export default function CustomizeStudio({
       setLayersSilently((prev) =>
         prev.map((l) => {
           if (l.type !== "gallery" || l.designId !== initialDesign.id) return l;
-          if (l.box !== initialBox.current) return refit({ ...l, aspect });
-          const spot = fixedPrintFor(locations.map((x) => x.id), aspect);
-          const box = toGuideBox(getLocation(spot.location)!, spot.placement);
+          if (l.box !== initialBox.current) return refit({ ...l, aspect }, shape);
+          const spot = fixedPrintFor(locations.map((x) => x.id), aspect, shape);
+          const box = toGuideBox(getLocation(spot.location, shape)!, spot.placement);
           initialBox.current = box;
           return { ...l, aspect, area: spot.location, box };
         })
@@ -367,6 +441,8 @@ export default function CustomizeStudio({
   const [addTo, setAddTo] = useState<string | null>(null);
   /** Cinematic camera loop round the garment: 0 = off, a new number restarts it */
   const [showcase, setShowcase] = useState(0);
+  /** The floating guide in full-screen 3D (desktop) */
+  const [fullGuide, setFullGuide] = useState<"large" | "small" | "hidden">("large");
   const [recording, setRecording] = useState(false);
 
   /** Records one showcase loop from the 3D canvas and downloads it. */
@@ -407,7 +483,9 @@ export default function CustomizeStudio({
     return () => window.removeEventListener("keydown", onKey);
   }, [full]);
   const [newText, setNewText] = useState("YOUR TEXT");
-  const [view, setView] = useState<{ name: PrintView; n: number }>({ name: "front", n: 0 });
+  const [view, setView] = useState<{ name: PrintView; n: number; dist?: number; aim?: number }>({ name: "front", n: 0 });
+  /** Outline the picked print area on the 3D garment, until the visitor rotates or zooms it */
+  const [hint, setHint] = useState(false);
 
   const [storeCat, setStoreCat] = useState(initialDesign?.category ?? "all");
   const [storeQuery, setStoreQuery] = useState("");
@@ -441,7 +519,7 @@ export default function CustomizeStudio({
         return { layer, loc, placement: loc ? toPlacement(loc, layer.box) : null };
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [layers, pricing]
+    [layers, pricing, shape]
   );
   const printed = placed.filter((p): p is { layer: Layer; loc: PrintLocation; placement: PrintPlacement } => !!p.loc);
   const offGarment = placed.length - printed.length;
@@ -480,32 +558,60 @@ export default function CustomizeStudio({
     return () => clearTimeout(t);
   }, []);
   const waitingForPrint = !shapeKnown || (!!initialDesign && layers.length > 0 && viewerPrints.length === 0);
-  const guideLayers = layers.map((l) => ({ id: l.id, src: srcOf(l), box: l.box, aspect: l.aspect, area: l.area }));
+  const guideLayers = layers.map((l) => ({ id: l.id, src: srcOf(l), box: l.box, aspect: l.aspect, area: l.area, image: l.type !== "text" }));
 
   const sel = layers.find((l) => l.id === selected) ?? null;
   const selPiece = sel ? locations.find((l) => l.id === sel.area) : undefined;
 
-  const focus = (v: PrintView) => setView((cur) => ({ name: v, n: cur.n + 1 }));
+  const focus = (v: PrintView, dist?: number, aim?: number) => setView((cur) => ({ name: v, n: cur.n + 1, dist, aim }));
+  /** Turns the 3D garment to a print area and zooms in on it (and briefly outlines it if it's empty) */
+  const focusArea = (loc: PrintLocation) => {
+    // Aim at the area's centre, so small areas high up (upper back) aren't cut off
+    focus(loc.view, zoomFor(loc), loc.top + loc.inches.h / 2);
+    setHint(true);
+  };
 
   // Every change keeps the design inside its print area.
   const updateLayer = (id: string, patch: Partial<Layer>) =>
-    setLayers((prev) => prev.map((l) => (l.id === id ? refit({ ...l, ...patch } as Layer) : l)));
+    setLayers((prev) => prev.map((l) => (l.id === id ? refit({ ...l, ...patch } as Layer, shape) : l)));
+
+  // One image per print area (text can go anywhere, also over an image).
+  const isImage = (l: Art) => l.type !== "text";
+  const imageIn = (areaId: string, except?: string) => layers.find((l) => isImage(l) && l.area === areaId && l.id !== except);
 
   /** Moves a design to another print area, sized to fit it. */
   const moveToArea = (l: Layer, loc: PrintLocation) => {
     if (l.area === loc.id) return;
+    if (isImage(l) && imageIn(loc.id, l.id)) return;
     updateLayer(l.id, { area: loc.id, box: toGuideBox(loc, newPlacement(loc, l.aspect)) });
     if (loc.view !== view.name) focus(loc.view);
   };
 
   /** Adds a design to the chosen print area (by default the main area of the side being viewed). */
-  const addTarget = locations.find((l) => l.id === (addTo ?? AREA_FOR_VIEW[view.name])) ?? locations[0];
+  // With no area picked, the next design goes on the main area of the side
+  // being viewed if it's free, otherwise the first free area.
+  const viewArea = locations.find((l) => l.id === AREA_FOR_VIEW[view.name]) ?? locations[0];
+  const addTarget =
+    locations.find((l) => l.id === addTo) ??
+    (!imageIn(viewArea.id) ? viewArea : locations.find((l) => !imageIn(l.id)) ?? viewArea);
   const addLayer = (art: Art, aspect = 1) => {
     const loc = addTarget;
     if (loc.view !== view.name) focus(loc.view);
     const layer = { ...art, id: newId(), area: loc.id, aspect, box: toGuideBox(loc, newPlacement(loc, aspect)) } as Layer;
-    setLayers((prev) => [...prev, layer]);
+    if (!isImage(art)) {
+      setLayers((prev) => [...prev, layer]);
+      setSelected(layer.id);
+      return;
+    }
+    // An image replaces the one already on this area…
+    const old = imageIn(loc.id);
+    setLayers((prev) => [...prev.filter((l) => l.id !== old?.id), layer]);
     setSelected(layer.id);
+    // …and the picker moves on to the next free area for the next image.
+    const i = locations.findIndex((l) => l.id === loc.id);
+    const order = [...locations.slice(i + 1), ...locations.slice(0, i)];
+    const next = order.find((l) => !layers.some((x) => x.id !== old?.id && isImage(x) && x.area === l.id));
+    if (next) setAddTo(next.id);
   };
 
   // Add → Text: show the text being typed on the shirt before it's added.
@@ -523,7 +629,7 @@ export default function CustomizeStudio({
       clearTimeout(t);
     };
   }, [typing, color]);
-  const shirtPrints = useMemo(
+  const basePrints = useMemo(
     () =>
       typing && typed
         ? [
@@ -538,6 +644,38 @@ export default function CustomizeStudio({
           ]
         : viewerPrints,
     [viewerPrints, typing, typed, addTarget]
+  );
+  // Where the next design goes, outlined on the 3D garment — only while that
+  // area is still empty (a design already there shows the spot itself).
+  // Shown after the visitor picks the area, gone once they rotate or zoom the
+  // garment. Hidden in the order preview snapshot, the showcase and its video.
+  const outlineArea =
+    !hint || !addTo || status === "adding" || showcase || recording || panel !== "add" || layers.some((l) => l.area === addTarget.id)
+      ? null
+      : addTarget;
+  const outlineOnDark = readableOn(color) === "#ffffff";
+  const outlineKey = outlineArea ? `${outlineArea.inches.w}x${outlineArea.inches.h}` : "";
+  const outlineSrc = useMemo(
+    () => (outlineKey && typeof document !== "undefined" ? drawAreaOutline(outlineArea!.inches, outlineOnDark) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [outlineKey, outlineOnDark]
+  );
+  const shirtPrints = useMemo(
+    () =>
+      outlineArea && outlineSrc
+        ? [
+            {
+              id: "area-outline",
+              location: outlineArea.id,
+              src: outlineSrc,
+              placement: { x: 0.5, y: 0.5, w: 1, rotation: 0 },
+              aspect: outlineArea.inches.w / outlineArea.inches.h,
+              knockout: false,
+            },
+            ...basePrints,
+          ]
+        : basePrints,
+    [basePrints, outlineArea, outlineSrc]
   );
   const guidePreview = useMemo(
     () =>
@@ -559,8 +697,8 @@ export default function CustomizeStudio({
   };
 
   const duplicateLayer = (l: Layer) => {
-    const nudge = (getLocation(l.area)?.rect.w ?? 200) * 0.08;
-    const copy = refit({ ...l, id: newId(), box: { ...l.box, cx: l.box.cx + nudge, cy: l.box.cy + nudge } } as Layer);
+    const nudge = (getLocation(l.area, shape)?.rect.w ?? 200) * 0.08;
+    const copy = refit({ ...l, id: newId(), box: { ...l.box, cx: l.box.cx + nudge, cy: l.box.cy + nudge } } as Layer, shape);
     setLayers((prev) => [...prev, copy]);
     setSelected(copy.id);
   };
@@ -579,9 +717,20 @@ export default function CustomizeStudio({
   const selectLayer = (id: string | null) => {
     setSelected(id);
     const l = layers.find((x) => x.id === id);
-    const loc = l && getLocation(l.area);
-    if (loc && loc.view !== view.name) focus(loc.view);
-    if (l) setPanel("designs");
+    const loc = l && getLocation(l.area, shape);
+    // Turn and zoom the 3D garment to the design, aiming at where it sits
+    if (l && loc) focus(loc.view, zoomFor(loc), loc.top + toPlacement(loc, l.box).y * loc.inches.h);
+    // The left panel stays where it is (usually "Add design", so adding the
+    // next design is one tap away); the selection bar under the guide opens Edit.
+  };
+
+  /** Clicking away from the design (colour, size, summary…) lets go of it and goes back to adding. */
+  const releaseSelection = () => {
+    setAddTo(null);
+    setHint(false);
+    if (!selected) return;
+    setSelected(null);
+    if (panel === "designs") setPanel("add");
   };
 
   // Re-render text designs shortly after their text, font or colour changes.
@@ -602,7 +751,7 @@ export default function CustomizeStudio({
         prev.map((l) => {
           const r = results.get(l.id);
           if (!r || l.type !== "text" || textKey(l) !== r.key) return l;
-          return r.out ? refit({ ...l, src: r.out.src, aspect: r.out.aspect, rendered: r.key }) : { ...l, rendered: r.key };
+          return r.out ? refit({ ...l, src: r.out.src, aspect: r.out.aspect, rendered: r.key }, shape) : { ...l, rendered: r.key };
         })
       );
     }, 200);
@@ -769,6 +918,8 @@ export default function CustomizeStudio({
         });
       }
       let previewUrl: string | undefined;
+      // Let the 3D view redraw without the print-area outline first
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const canvas = viewerRef.current?.querySelector("canvas");
       if (canvas) {
         try {
@@ -800,7 +951,7 @@ export default function CustomizeStudio({
   };
 
   const fixed = printed.length === 1 && layers.length === 1 ? printed[0] : null;
-  const fixedSpot = fixed ? fixedPrintFor(locations.map((l) => l.id), fixed.layer.aspect) : fixedPrint;
+  const fixedSpot = fixed ? fixedPrintFor(locations.map((l) => l.id), fixed.layer.aspect, shape) : fixedPrint;
   const isFixedStorePrint =
     !!fixed &&
     fixed.layer.type === "gallery" &&
@@ -825,18 +976,21 @@ export default function CustomizeStudio({
           if (layerId) updateLayer(layerId, { src, aspect, original, edit } as Partial<Layer>);
           else addLayer({ type: "upload", src, name, original, edit }, aspect);
           setArtEditor(null);
-          // Show its size controls and the Artwork button for further edits
-          setPanel("designs");
+          // A new upload keeps the "Add design" panel open for the next one;
+          // the selection bar under the guide opens its size controls.
         }}
       />,
       document.body
     );
 
-  const addButton = (
+  /** `onLight`: on a white panel, so hover goes dark instead of white */
+  const addButtonFor = (onLight = false) => (
     <button
       onClick={handleAdd}
       disabled={status === "adding"}
-      className="flex items-center justify-center gap-2 bg-lime text-ink font-semibold px-6 py-3.5 rounded-full hover:bg-white transition-colors disabled:opacity-60"
+      className={`flex items-center justify-center gap-2 bg-lime text-ink font-semibold px-6 py-3.5 rounded-full transition-colors disabled:opacity-60 ${
+        onLight ? "w-full hover:bg-ink hover:text-lime" : "hover:bg-white"
+      }`}
     >
       {status === "adding" ? (
         <>
@@ -853,6 +1007,7 @@ export default function CustomizeStudio({
       )}
     </button>
   );
+  const addButton = addButtonFor();
 
   // Phones (and full screen on any device): pill to switch between 3D and the flat guide.
   const stageSwitch = (
@@ -887,14 +1042,52 @@ export default function CustomizeStudio({
       activeArea={selPiece?.id}
       selected={selected}
       onSelect={selectLayer}
+      garment={garmentModel(g.slug)}
       onChange={(id, box) => updateLayer(id, { box })}
+      onMoveArea={(id, area, box) => {
+        const loc = getLocation(area, shape);
+        if (!loc) return;
+        const moved = layers.find((l) => l.id === id);
+        updateLayer(id, { area, box });
+        setSelected(id);
+        focus(loc.view, zoomFor(loc), loc.top + toPlacement(loc, box).y * loc.inches.h);
+        // The area it left is free again: point "Adding here" at it
+        if (moved && isImage(moved) && !imageIn(moved.area, id)) setAddTo(moved.area);
+      }}
       onAspect={(id, aspect) =>
         setLayersSilently((prev) =>
-          prev.map((l) => (l.id === id && Math.abs(l.aspect - aspect) > 0.001 ? refit({ ...l, aspect } as Layer) : l))
+          prev.map((l) => (l.id === id && Math.abs(l.aspect - aspect) > 0.001 ? refit({ ...l, aspect } as Layer, shape) : l))
         )
       }
     />
   );
+
+  // The selected design, under the guide: edit it or remove it without leaving "Add design"
+  const selectionBar = (cls: string) =>
+    sel && (
+      <div className={`items-center gap-2 rounded-2xl bg-ink text-paper pl-3 pr-1.5 py-1.5 ${cls}`}>
+        <span className="min-w-0 flex-1 text-xs leading-tight">
+          <span className="block font-semibold truncate">{nameOf(sel)}</span>
+          <span className="block text-paper/60">{selPiece?.label ?? "Not printed"} · selected</span>
+        </span>
+        <button
+          onClick={() => {
+            // The edit tools are in the side panel, so leave full screen first
+            setFull(false);
+            setPanel("designs");
+          }}
+          className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-lime text-ink text-xs font-semibold px-3 py-2 hover:bg-white transition-colors"
+        >
+          <Pencil className="w-3.5 h-3.5" /> Edit size & style
+        </button>
+        <button onClick={() => removeLayer(sel.id)} aria-label="Remove design" title="Remove" className="shrink-0 p-2 rounded-full hover:bg-white/10">
+          <Trash2 className="w-4 h-4" />
+        </button>
+        <button onClick={releaseSelection} aria-label="Done with this design" title="Done" className="shrink-0 p-2 rounded-full hover:bg-white/10">
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+    );
 
   // Full screen on/off — top-right of the 3D view, and of the guide on phones
   const fullButton = (dark: boolean) => (
@@ -932,36 +1125,68 @@ export default function CustomizeStudio({
         prints={shirtPrints}
         view={view.name}
         viewNonce={view.n}
+        viewDistance={view.dist ?? null}
+        viewAimIn={view.aim ?? null}
+        onInteract={() => {
+          // Rotating or zooming lets go of the picked print area
+          setHint(false);
+          setAddTo(null);
+        }}
         autoRotate={false}
         onReady={waitingForPrint ? undefined : markPreviewReady}
       />
       <PreviewCover dark={dark} hidden={previewReady} />
       {/* Phones spin the shirt by dragging (and it turns to the chosen print area), so these are desktop-only */}
-      <div className="hidden lg:flex absolute top-4 left-1/2 -translate-x-1/2 gap-1.5">
-        {(
-          [
-            ["front", "Front"],
-            ["back", "Back"],
-            ["left", "Left"],
-            ["right", "Right"],
-          ] as const
-        ).map(([v, label]) => (
-          <button
-            key={v}
-            onClick={() => focus(v)}
-            className={`text-xs font-semibold px-3 py-1.5 rounded-full border transition-colors ${
-              view.name === v
-                ? dark
-                  ? "bg-paper text-ink border-paper"
-                  : "bg-ink text-paper border-ink"
-                : dark
-                  ? "bg-white/5 border-white/15 hover:border-white/50"
-                  : "bg-white/90 border-line hover:border-ink"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+      {/* Print areas: pick one to zoom the 3D garment to it (and add the next design there) */}
+      <div className="hidden lg:flex absolute top-4 left-1/2 -translate-x-1/2 z-10 gap-1.5 flex-wrap justify-center max-w-[calc(100%-7rem)]">
+        <button
+          onClick={() => {
+            focus("front", HOME_ZOOM);
+            setAddTo(null);
+            setHint(false);
+            setSelected(null);
+          }}
+          title="Show the whole garment"
+          className={`text-xs font-semibold px-3 py-1.5 rounded-full border transition-colors ${
+            dark ? "bg-white/5 border-white/15 hover:border-white/50" : "bg-white/90 border-line hover:border-ink"
+          }`}
+        >
+          Whole
+        </button>
+        {locations.map((l) => {
+          const on = (sel ? sel.area : addTo) === l.id;
+          const filled = layers.some((x) => x.area === l.id);
+          return (
+            <button
+              key={l.id}
+              onClick={() => {
+                setSelected(null);
+                setAddTo(l.id);
+                setPanel("add");
+                focusArea(l);
+              }}
+              title={`Zoom to the ${l.label.toLowerCase()} (${areaSize(l)})`}
+              className={`inline-flex items-center gap-1.5 text-xs font-semibold pl-1.5 pr-3 py-1 rounded-full border transition-colors ${
+                on
+                  ? dark
+                    ? "bg-paper text-ink border-paper"
+                    : "bg-ink text-paper border-ink"
+                  : dark
+                    ? "bg-white/5 border-white/15 hover:border-white/50"
+                    : "bg-white/90 border-line hover:border-ink"
+              }`}
+            >
+              <span
+                className={`w-4.5 h-4.5 rounded-full text-[10px] font-black flex items-center justify-center ${
+                  filled ? "bg-lime text-ink" : "bg-[#c99700] text-white"
+                }`}
+              >
+                {filled ? <Check className="w-2.5 h-2.5" strokeWidth={4} /> : PRINT_AREA_NUMBER(l)}
+              </span>
+              {l.label}
+            </button>
+          );
+        })}
       </div>
       {/* Showcase: one cinematic camera move round the garment, and a clip of it to save */}
       <div className="absolute right-3 bottom-3 lg:right-4 lg:bottom-4 flex gap-1.5">
@@ -1131,8 +1356,8 @@ export default function CustomizeStudio({
                 <p>
                   <span className="font-semibold">Print:</span>{" "}
                   {fixedSpot.location === "front" || fixedSpot.location === "back"
-                    ? `${getLocation(fixedSpot.location)?.label.toLowerCase()} (${areaSize(getLocation(fixedSpot.location)!)} area), ${(fixedSpot.placement.w * (getLocation(fixedSpot.location)?.inches.w ?? 13)).toFixed(1)}″ wide, centred, top edge ${FIXED_PRINT_SPEC.topIn}″ below the shoulder line.`
-                    : `${getLocation(fixedSpot.location)?.label.toLowerCase()}, centred.`}
+                    ? `${getLocation(fixedSpot.location, shape)?.label.toLowerCase()} (${areaSize(getLocation(fixedSpot.location, shape)!)} area), ${(fixedSpot.placement.w * (getLocation(fixedSpot.location, shape)?.inches.w ?? 13)).toFixed(1)}″ wide, centred, top edge ${FIXED_PRINT_SPEC.topIn}″ below the shoulder line.`
+                    : `${getLocation(fixedSpot.location, shape)?.label.toLowerCase()}, centred.`}
                 </p>
               ) : printed.length ? (
                 <ul className="space-y-1">
@@ -1161,7 +1386,7 @@ export default function CustomizeStudio({
               </summary>
               <div className="px-4 pb-4 space-y-4">
                 <div className="rounded-xl bg-paper p-3">
-                  <PositionGuide readOnly locations={locations} color={color} layers={guideLayers} />
+                  <PositionGuide readOnly locations={locations} color={color} layers={guideLayers} garment={garmentModel(g.slug)} />
                 </div>
                 <PrintAreasLegend locations={locations} prices={pricing.location} used={areasUsed.map((l) => l.id)} />
                 <p className="text-xs text-muted">
@@ -1268,7 +1493,7 @@ export default function CustomizeStudio({
         <aside className="order-2 lg:order-1 min-w-0 bg-paper text-ink flex flex-col lg:min-h-0">
           {/* Three clear steps */}
           <nav
-            className="sticky top-[max(38vh,16rem)] lg:static z-10 shrink-0 grid grid-cols-3 gap-1 p-2 border-b border-line bg-white"
+            className="sticky top-[max(38vh,16rem)] lg:static z-10 shrink-0 grid grid-cols-3 lg:grid-cols-2 gap-1 p-2 border-b border-line bg-white"
             aria-label="Editor panels"
           >
             {(
@@ -1284,7 +1509,7 @@ export default function CustomizeStudio({
                 aria-current={panel === id}
                 className={`relative flex flex-col items-center gap-0.5 rounded-xl px-1 py-2.5 transition-colors ${
                   panel === id ? "bg-ink text-paper" : "hover:bg-paper text-ink"
-                }`}
+                } ${id === "shirt" ? "lg:hidden" : ""}`}
               >
                 <Icon className="w-4 h-4" />
                 <span className="text-xs font-semibold">{label}</span>
@@ -1299,6 +1524,7 @@ export default function CustomizeStudio({
           </nav>
 
           <div className="flex-1 lg:min-h-0 lg:overflow-y-auto p-5 space-y-5">
+            {panel !== "designs" && selectionBar("flex lg:hidden")}
             {restored && (
               <div className="flex items-center justify-between gap-3 rounded-2xl bg-lime px-4 py-2.5 text-xs">
                 <span className="font-semibold">Welcome back — we kept your design.</span>
@@ -1314,32 +1540,75 @@ export default function CustomizeStudio({
             )}
             {panel === "add" && (
               <>
-                {/* Where to print first, then what */}
-                <label className="flex items-center justify-between gap-3 rounded-2xl bg-white border border-line px-4 py-3">
-                  <span className="text-xs">
-                    <span className="block font-bold uppercase tracking-widest text-muted">Print on</span>
-                    <span className="block text-muted mt-0.5">{areaSize(addTarget)} max</span>
-                  </span>
-                  <span className="relative">
-                    <select
-                      value={addTarget.id}
-                      onChange={(e) => {
-                        setAddTo(e.target.value);
-                        const l = getLocation(e.target.value);
-                        if (l && l.view !== view.name) focus(l.view);
-                      }}
-                      className="appearance-none rounded-full bg-ink text-paper text-sm font-semibold pl-4 pr-9 py-2 cursor-pointer"
-                    >
-                      {locations.map((l) => (
-                        <option key={l.id} value={l.id}>
-                          {l.label}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-paper" />
-                  </span>
-                </label>
+                {/* 1 · Where to print: the print areas, numbered like the guide */}
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-widest text-muted mb-2">1 · Where to print</p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {locations.map((l) => {
+                      const on = addTo === l.id;
+                      const img = layers.some((x) => isImage(x) && x.area === l.id);
+                      const texts = layers.filter((x) => !isImage(x) && x.area === l.id).length;
+                      const filled = img || texts > 0;
+                      return (
+                        <button
+                          key={l.id}
+                          type="button"
+                          onClick={() => {
+                            setAddTo(l.id);
+                            focusArea(l);
+                          }}
+                          aria-pressed={on}
+                          className={`relative flex gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                            filled ? "bg-lime border-lime" : "bg-white border-line hover:border-ink/40"
+                          } ${on ? "ring-2 ring-ink border-ink!" : ""}`}
+                        >
+                          {/* Green = has a design; dark outline = where the next design goes */}
+                          <span
+                            className={`w-5 h-5 shrink-0 rounded-full text-[11px] font-black flex items-center justify-center ${
+                              filled ? "bg-ink text-lime" : "bg-[#c99700] text-white"
+                            }`}
+                          >
+                            {filled ? <Check className="w-3 h-3" strokeWidth={3.5} /> : PRINT_AREA_NUMBER(l)}
+                          </span>
+                          <span className="min-w-0 flex-1 leading-tight">
+                            <span className="block text-xs font-semibold truncate">{l.label}</span>
+                            <span className={`block text-[11px] mt-0.5 whitespace-nowrap ${filled ? "text-ink/70" : "text-muted"}`}>
+                              {areaSize(l)}
+                            </span>
+                            <span className="mt-1 flex items-center justify-between gap-1">
+                              <span className={`text-[10px] font-semibold truncate ${filled ? "text-ink" : on ? "text-ink" : "text-muted/70"}`}>
+                                {img ? "Has a design" : texts > 0 ? `${texts} text` : on ? "Adding here" : "Free"}
+                                {img && texts > 0 && ` + ${texts} text`}
+                              </span>
+                              <span className="text-[10px] font-bold whitespace-nowrap">+{formatPrice(pricing.location[l.id] ?? 0)}</span>
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="mt-2 flex items-center gap-3 text-[10px] text-muted">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-2.5 rounded-sm bg-lime" /> Has a design
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-2.5 rounded-sm ring-2 ring-ink" /> Next design goes here
+                    </span>
+                  </p>
+                  {!addTo && (
+                    <p className="mt-2 text-[11px] text-muted">
+                      Tap an area to choose — otherwise your next design goes on the <b className="text-ink">{addTarget.label.toLowerCase()}</b>.
+                    </p>
+                  )}
+                  {addTo && tab !== "text" && imageIn(addTarget.id) && (
+                    <p className="mt-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] leading-snug text-amber-900">
+                      <b>{addTarget.label}</b> has a design — a new image here replaces it. Pick a free area, or add text.
+                    </p>
+                  )}
+                </div>
 
+                <div>
+                <p className="text-xs font-bold uppercase tracking-widest text-muted mb-2">2 · What to add</p>
                 <div className="grid grid-cols-3 gap-2">
                   {(
                     [
@@ -1358,6 +1627,7 @@ export default function CustomizeStudio({
                       <Icon className="w-5 h-5" /> {label}
                     </button>
                   ))}
+                </div>
                 </div>
 
                 {tab === "store" && (
@@ -1527,6 +1797,7 @@ export default function CustomizeStudio({
                       canForward={layers.indexOf(sel) < layers.length - 1}
                       canBack={layers.indexOf(sel) > 0}
                       onArea={(l) => moveToArea(sel, l)}
+                      taken={isImage(sel) ? locations.filter((l) => imageIn(l.id, sel.id)).map((l) => l.id) : []}
                       onBox={(box) => updateLayer(sel.id, { box })}
                       onText={(text) => updateLayer(sel.id, { text } as Partial<Layer>)}
                       onStyle={(patch) =>
@@ -1559,31 +1830,14 @@ export default function CustomizeStudio({
                 </>
               ))}
 
-            {panel === "shirt" && options}
+            {panel === "shirt" && (
+              <>
+                <div className="lg:hidden space-y-5" onPointerDown={releaseSelection}>{options}</div>
+                <p className="hidden lg:block text-sm text-muted">Garment, colour and size are in the panel on the right.</p>
+              </>
+            )}
           </div>
 
-          {/* What you're buying, always visible */}
-          <details className="group shrink-0 border-t border-line bg-white hidden lg:block">
-            <summary className="flex items-center gap-3 px-5 py-3.5 cursor-pointer list-none [&::-webkit-details-marker]:hidden">
-              <span className="w-8 h-8 rounded-full border border-black/15 shrink-0" style={{ backgroundColor: color }} />
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-semibold truncate">
-                  {g.label} · {colorLabel(color, colors)} · {size}
-                  {qty > 1 && ` × ${qty}`}
-                </span>
-                <span className="block text-xs text-muted truncate">
-                  {areasUsed.length ? `${printed.length} design${printed.length === 1 ? "" : "s"} · ${areasUsed.map((l) => l.label).join(", ")}` : "No prints yet"}
-                </span>
-              </span>
-              <span className="text-right shrink-0">
-                <span className="block font-display font-bold">{formatPrice(unitPrice * qty)}</span>
-                <span className="text-[11px] text-muted inline-flex items-center gap-0.5">
-                  Details <ChevronDown className="w-3 h-3 transition-transform group-open:rotate-180" />
-                </span>
-              </span>
-            </summary>
-            <div className="px-5 pb-4 text-muted">{priceLines}</div>
-          </details>
         </aside>
 
         {/* 3D */}
@@ -1596,12 +1850,52 @@ export default function CustomizeStudio({
           } ${stage === "3d" ? "" : full ? "hidden" : "hidden lg:block"}`}
         >
           {viewer(true)}
-          {/* Full-screen 3D on desktop: a small live guide in the corner to move designs while watching the shirt */}
-          {full && (
-            <div className="hidden lg:block absolute left-4 top-4 z-20 w-72 rounded-2xl bg-white p-3 shadow-2xl">
-              {positionGuide}
-            </div>
-          )}
+          {/* Full-screen 3D on desktop: a floating guide to move designs while watching the shirt —
+              large by default, can be made compact or tucked away */}
+          {full &&
+            (fullGuide === "hidden" ? (
+              <button
+                onClick={() => setFullGuide("large")}
+                className="hidden lg:inline-flex absolute left-4 top-4 z-20 items-center gap-2 rounded-full bg-white text-ink pl-3 pr-4 py-2 text-xs font-semibold shadow-2xl hover:bg-lime transition-colors"
+              >
+                <LayoutGrid className="w-4 h-4" /> Show position guide
+              </button>
+            ) : (
+              <div
+                className={`hidden lg:flex flex-col absolute left-4 top-4 z-20 max-h-[calc(100%-6rem)] rounded-3xl bg-white/95 backdrop-blur text-ink shadow-2xl ${
+                  fullGuide === "large" ? "w-[min(40vw,600px)]" : "w-80"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-muted">Position guide · {g.label}</p>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => setFullGuide(fullGuide === "large" ? "small" : "large")}
+                      title={fullGuide === "large" ? "Make it smaller" : "Make it bigger"}
+                      aria-label={fullGuide === "large" ? "Make the guide smaller" : "Make the guide bigger"}
+                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-paper"
+                    >
+                      {fullGuide === "large" ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                    </button>
+                    <button
+                      onClick={() => setFullGuide("hidden")}
+                      title="Hide the guide"
+                      aria-label="Hide the guide"
+                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-paper"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div className="min-h-0 overflow-y-auto px-4 pb-4">
+                  {positionGuide}
+                  <p className="text-[11px] text-muted text-center mt-2">
+                    {sel ? "Drag to move · drag onto another area to move it · corners resize" : "Drag a design to move it · drop it on another area"}
+                  </p>
+                  {selectionBar("flex mt-3")}
+                </div>
+              </div>
+            ))}
           {stageSwitch}
           {fullButton(true)}
         </section>
@@ -1619,7 +1913,17 @@ export default function CustomizeStudio({
           }`}
         >
           {!full && (
-            <p className="hidden lg:block text-center text-xs font-bold uppercase tracking-[0.25em] text-muted mb-4">Position guide</p>
+            <div className="hidden lg:flex items-center justify-center gap-2 mb-4">
+              <p className="text-xs font-bold uppercase tracking-[0.25em] text-muted">Position guide</p>
+              {/* Which garment the guide shows; re-keyed so it pops when the garment changes */}
+              <span
+                key={g.slug}
+                className="inline-flex items-center gap-1.5 rounded-full bg-ink text-paper px-2.5 py-1 text-[11px] font-semibold animate-in fade-in zoom-in-90 duration-300"
+              >
+                <span className="w-2.5 h-2.5 rounded-full border border-white/40" style={{ backgroundColor: color }} />
+                {g.label}
+              </span>
+            </div>
           )}
           {/* On phones the guide shrinks to fit the pinned stage */}
           <div
@@ -1635,14 +1939,47 @@ export default function CustomizeStudio({
           </div>
           {!full && (
             <>
+              {selectionBar("hidden lg:flex mt-3")}
               <p className="hidden lg:block text-[11px] text-muted text-center mt-3">
-                {sel ? "Drag to move · drag a corner to resize · edit it in the Edit tab" : "Tap a design to edit it"}
+                {sel
+                  ? "Drag to move · drag onto another area to move it there · corners resize · click anywhere else when done"
+                  : layers.length
+                    ? "Tap a design to edit it · drag it onto another area to move it"
+                    : "Add a design on the left, then drag it where you want it"}
               </p>
 
-              <div className="hidden lg:block mt-5 pt-5 border-t border-line">
-                <p className="text-xs font-bold uppercase tracking-widest text-muted mb-2.5">Print areas & sizes</p>
-                <PrintAreasLegend locations={locations} prices={pricing.location} used={areasUsed.map((l) => l.id)} />
+              {/* Garment, colour, size and the order: visible next to the design, not behind a tab.
+                  Clicking here lets go of the selected design. */}
+              <div onPointerDown={releaseSelection}>
+              <div className="hidden lg:block mt-5 pt-5 border-t border-line space-y-5">{options}</div>
+
+              <div className="hidden lg:block mt-6 rounded-2xl bg-paper p-4">
+                <div className="flex items-center gap-3">
+                  <span className="w-9 h-9 rounded-full border border-black/15 shrink-0" style={{ backgroundColor: color }} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-semibold truncate">
+                      {g.label} · {colorLabel(color, colors)} · {size}
+                    </span>
+                    <span className="block text-xs text-muted truncate">
+                      {areasUsed.length
+                        ? `${printed.length} design${printed.length === 1 ? "" : "s"} · ${areasUsed.map((l) => l.label).join(", ")}`
+                        : "No prints yet"}
+                    </span>
+                  </span>
+                </div>
+                <div className="mt-3 pt-3 border-t border-line text-muted">{priceLines}</div>
+                <div className="mt-3 pt-3 border-t border-line flex items-baseline justify-between">
+                  <span className="text-sm font-semibold">
+                    Total{qty > 1 && <span className="text-muted font-normal"> · {formatPrice(unitPrice)} × {qty}</span>}
+                  </span>
+                  <span className="font-display text-xl font-bold">{formatPrice(unitPrice * qty)}</span>
+                </div>
+                <div className="mt-4">{addButtonFor(true)}</div>
+                <p className="mt-2 text-center text-[11px] text-muted">We confirm your design and payment by phone before printing.</p>
               </div>
+              </div>
+
+
             </>
           )}
         </aside>
@@ -1676,6 +2013,7 @@ function SelectedDesign({
   canForward,
   canBack,
   onArea,
+  taken,
   onBox,
   onText,
   onStyle,
@@ -1698,6 +2036,8 @@ function SelectedDesign({
   canForward: boolean;
   canBack: boolean;
   onArea: (l: PrintLocation) => void;
+  /** Areas that already have another image (one image per area) */
+  taken: string[];
   onBox: (b: GuideBox) => void;
   onText: (t: string) => void;
   onStyle: (patch: Partial<TextStyle>) => void;
@@ -1785,12 +2125,15 @@ function SelectedDesign({
         <div className="grid grid-cols-2 gap-1.5">
           {locations.map((l) => {
             const on = layer.area === l.id;
+            const full = taken.includes(l.id);
             return (
               <button
                 key={l.id}
                 onClick={() => onArea(l)}
+                disabled={full}
+                title={full ? `${l.label} already has a design` : undefined}
                 aria-pressed={on}
-                className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                   on ? "bg-ink text-paper border-ink" : "border-line hover:border-ink/40"
                 }`}
               >
